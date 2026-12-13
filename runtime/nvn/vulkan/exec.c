@@ -21,6 +21,7 @@
 #include "../../settings.h"
 #include "../../frame_rate.h"
 #include "../../vr/vr.h"
+#include "../../vr/vr_panel_bounds.h"
 #include "../../vr/vr_rig.h"
 #include "multiview.h"
 #include "../paint_filter.h"
@@ -696,7 +697,7 @@ static void guest_copy_flush(void) { gcopy_gen++; }
 #define EYE_MEMO_TAB 16384
 static struct { const void *rec; uint64_t addr, size; uint32_t list, gen; bool twice; VkSpan span; } eye_memo[EYE_MEMO_TAB];
 static uint32_t eye_memo_list;    // the stereo list being replayed (entries of other lists are stale)
-static int eye_memo_mode;         // 0 off, 1 eye 0 records, 2 eye 1 reuses
+static int eye_memo_mode;         // 0 off, 1 record, 2 reuse, 3 reuse only unmodified vertex data
 static const void *eye_memo_rec;  // the command being executed (draw())
 static uint64_t stat_eye_memo_hits, stat_eye_memo_bytes, stat_eye_splits;
 static uint64_t stat_feedback_direct;  // (depth targets sampled in place)
@@ -705,11 +706,11 @@ static uint32_t eye_memo_slot(const void *rec, uint64_t addr, uint64_t size) {
     return (uint32_t)(h ^ (h >> 29)) & (EYE_MEMO_TAB - 1);
 }
 
-static VkSpan guest_copy(uint64_t addr, uint64_t size) {
+static VkSpan guest_copy(uint64_t addr, uint64_t size, bool vertex) {
     uint32_t mslot = 0;
-    if (eye_memo_mode && eye_memo_rec) {
+    if (eye_memo_mode && (eye_memo_mode != 3 || vertex) && eye_memo_rec) {
         mslot = eye_memo_slot(eye_memo_rec, addr, size);
-        if (eye_memo_mode == 2) {
+        if (eye_memo_mode >= 2) {
             const __typeof__(eye_memo[0]) *e = &eye_memo[mslot];
             if (e->list == eye_memo_list && e->rec == eye_memo_rec && e->addr == addr && e->size == size && !e->twice &&
                 vk_transient_hold(e->span.buf, e->gen)) {  // (its chunk still holds it - also after eye 0 was submitted)
@@ -1458,7 +1459,11 @@ static bool written_since_barrier(const NvnTexture *t) {  // (the same object, o
     return false;
 }
 
-static void begin_pass(void) {
+static VkRect2D scissor_rect(void);
+
+// A clear on a fresh render pass can initialize the tile directly. An
+// existing pass still needs the explicit clear at its original position.
+static void begin_pass(VkClearAttachment *initial) {
     // The same targets as the open pass: it goes on (setting the same targets again would otherwise end the pass
     // and start it again, with its attachment barriers)
     if (in_pass && !memcmp(&pass_rt, &st.rt, sizeof st.rt) &&
@@ -1657,6 +1662,28 @@ static void begin_pass(void) {
                       minw, minh);
         vk_label_begin(cb, name);
         pass_labelled = true;
+    }
+    if (initial && !pass_mask_injected) {
+        vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
+        const VkRect2D rect = scissor_rect();
+        if (!rect.offset.x && !rect.offset.y && rect.extent.width == minw && rect.extent.height == minh) {
+            const uint32_t i = initial->colorAttachment;
+            if ((initial->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) && i < pass_ncolor && ca[i].imageView) {
+                ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                ca[i].clearValue = initial->clearValue;
+                initial->aspectMask = 0;
+            } else if (initial->aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+                if (has_d && (initial->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+                    da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    da.clearValue = initial->clearValue;
+                }
+                if (has_s && (initial->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+                    sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    sa.clearValue = initial->clearValue;
+                }
+                initial->aspectMask = 0;
+            }
+        }
     }
     vkCmdBeginRendering(cb, &ri);
     ss_forget();  // (whatever ran between the passes may have set its own state)
@@ -1908,7 +1935,23 @@ static void hidden_mask(float dval) {
 static void clear(int index, int kind, const void *color, uint32_t mask, bool depth, float dval, bool stencil, uint32_t sval,
                   uint32_t smask) {
     if (mv_skip()) return;  // (VR multiview: eye 0's pass cleared both eyes)
-    begin_pass();
+    const bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
+    VkClearAttachment initial = {0};
+    bool fold = false;
+#ifdef __ANDROID__
+    fold = simple && vr_stereo_active() && !getenv("SKYRECOMP_NO_TILE_CLEAR");
+    if (fold) {
+        if (index >= 0) {
+            initial.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            initial.colorAttachment = (uint32_t)index;
+            memcpy(initial.clearValue.color.float32, color, 16);
+        } else {
+            initial.aspectMask = (depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+            initial.clearValue.depthStencil = (VkClearDepthStencilValue){dval, sval};
+        }
+    }
+#endif
+    begin_pass(fold ? &initial : NULL);
     VkCommandBuffer cb = vk_cmd();
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     VkRect2D rect = scissor_rect();
@@ -1921,7 +1964,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
         g_black_clear_target = rgb[0] == 0 && rgb[1] == 0 && rgb[2] == 0 ? st.rt.color[0] : NULL;
         g_black_clear_frame = renderer_present_count();
     }
-    bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
+    if (fold && !initial.aspectMask) return;
     if (simple) {
         VkClearAttachment a[2];
         uint32_t n = 0;
@@ -2852,7 +2895,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         NvnShaderStage *ss = &st.program->stages[stage];
         uint64_t size = ss->const_size ? ss->const_size : 16;
         if (size < si->cbuf_size[1]) size = si->cbuf_size[1];
-        return ubo_span(guest_copy(ss->code_addr + ss->const_offset, size), size);  // (constant: shared per submission)
+        return ubo_span(guest_copy(ss->code_addr + ss->const_offset, size, false), size);  // (constant: shared per submission)
     }
     int idx = k - 3;  // cbuf_base
     Range r = (idx >= 0 && idx < 18) ? st.ubuf[stage][idx] : (Range){0, 0};
@@ -3089,7 +3132,7 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
     // snapshot: later CPU writes must not leak in. Shared by the draws of one submission binding the same range:
     // within a command list nothing writes guest memory (no inline UpdateUniformBuffer: that writes through below
     // and drops the shared copies).
-    return ubo_span(guest_copy(r.addr, size), size);
+    return ubo_span(guest_copy(r.addr, size, false), size);
 }
 
 // Guest heap as GPU buffers (VK_EXT_external_memory_host), zero-copy like metal.m's g_guest_buffer. An import pins its
@@ -4982,7 +5025,7 @@ static void draw_(CmdRec *r, bool indexed) {
     snap_reason = "draw-colorwrite";
     for (int i = 0; i < st.rt.ncolor; i++)
         if (st.rt.color[i] && ((st.channel_mask >> (i * 4)) & 0xF)) snapshots_invalidate(st.rt.color[i]);
-    begin_pass();
+    begin_pass(NULL);
     VkCommandBuffer cb = vk_cmd();
 
     uint32_t mode = (uint32_t)r->x[0];
@@ -5391,7 +5434,7 @@ static void draw_(CmdRec *r, bool indexed) {
             else need = (uint64_t)max_index * stride + 256;
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
-            else sp = guest_copy(v.addr, need ? need : 16);
+            else sp = guest_copy(v.addr, need ? need : 16, true);
         }
         VkDeviceSize off = sp.off;
         if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == off) continue;
@@ -6256,7 +6299,7 @@ void vk_present_hud_quad(VkCommandBuffer cb, TexBackend *b, const float mvp[16],
 
 // Share the swapchain view cache and load/store setup between the mask and HUD.
 static void begin_eye_overlay(VkCommandBuffer cb, void *image, uint32_t format,
-                              uint32_t w, uint32_t h, uint32_t layer) {
+                              uint32_t w, uint32_t h, uint32_t layer, VkRect2D area) {
     enum { WRAPS = 8 };
     static TexBackend wrap[WRAPS];
     static int next;
@@ -6278,7 +6321,7 @@ static void begin_eye_overlay(VkCommandBuffer cb, void *image, uint32_t format,
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = target,
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                     .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = area, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     vkCmdBeginRendering(cb, &ri);
 }
@@ -6291,7 +6334,7 @@ void vk_vr_vignette(VkCommandBuffer cb, VkImage image, VkFormat format, uint32_t
     const VkViewport vp = {0, 0, (float)w, (float)h, 0, 1};
     const VkRect2D sc = {{0, 0}, {w, h}};
     for (uint32_t eye = 0; eye < 2; eye++) {
-        begin_eye_overlay(cb, (void *)image, format, w, h, eye);
+        begin_eye_overlay(cb, (void *)image, format, w, h, eye, sc);
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
         vkCmdSetViewport(cb, 0, 1, &vp);
         vkCmdSetScissor(cb, 0, 1, &sc);
@@ -6316,7 +6359,12 @@ void vk_vr_vignette(VkCommandBuffer cb, VkImage image, VkFormat format, uint32_t
 void vk_vr_panel_into_eye(VkCommandBuffer cb, void *image, uint32_t format, uint32_t w, uint32_t h, uint32_t layer,
                           TexBackend *src, const float mvp[16], const float rect[4], bool flip, bool opaque) {
     if (!image || !src || !src->image) return;
-    begin_eye_overlay(cb, image, format, w, h, layer);
+    // Preserve the full-eye viewport and texture coordinates. Only tiles
+    // touched by this panel need to load and store the underlying scene.
+    const VrPanelBounds bounds = vr_panel_bounds(mvp, w, h);
+    if (!bounds.w || !bounds.h) return;
+    const VkRect2D sc = {{(int32_t)bounds.x, (int32_t)bounds.y}, {bounds.w, bounds.h}};
+    begin_eye_overlay(cb, image, format, w, h, layer, sc);
     VkPipeline p = present_pipeline_srgb((VkFormat)format, !opaque, true, 2);
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
     VkDescriptorImageInfo ii = {vk_default_sampler(true), raw_view(src), VK_IMAGE_LAYOUT_GENERAL};
@@ -6326,7 +6374,6 @@ void vk_vr_panel_into_eye(VkCommandBuffer cb, void *image, uint32_t format, uint
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, quad_layout, 0, 1, &ds, 0, NULL);
     VkViewport vp = {0, 0, (float)w, (float)h, 0, 1};
-    VkRect2D sc = {{0, 0}, {w, h}};
     vkCmdSetViewport(cb, 0, 1, &vp);
     vkCmdSetScissor(cb, 0, 1, &sc);
     float pc[24] = {0};
@@ -6860,6 +6907,11 @@ static void exec_list_stereo(uint64_t handle) {
                    e1_pre = prof_pre, e1_key = prof_key, e1_dyn = prof_dyn, e1_tex = prof_tex, e1_draws = stat_draws;
     // Depth/shadow lists deliberately upload their matrices again for eye 1.
     eye_memo_mode = memo_on && !g_stereo_shadow_or_depth ? 2 : 0;
+#ifdef __ANDROID__
+    // Shadow and depth lists still need their own uniform buffers. Only
+    // raw vertex spans can reuse the command's immutable upload.
+    if (memo_on && g_stereo_shadow_or_depth && !g_mv_list) eye_memo_mode = 3;
+#endif
     exec_list(handle, 0);
     eye_memo_mode = 0;
     vk_end_pass();

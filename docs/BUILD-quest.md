@@ -191,6 +191,49 @@ sequence ran at about 27 FPS at 1.00 and 32 FPS after scaling down to
 from a single run, excluding standby, transitions and wake-up. The
 trade-off is lower sharpness under load. Movie rates are not 3D rates.
 
+### Quest rendering cost
+
+On Quest the in-eye HUD uses its source texture directly. A separate
+OpenXR HUD swapchain is still available with `SKYRECOMP_VR_PANEL_QUAD=1`.
+The projected bounds of each panel limit which tiles the overlay pass
+touches. The full eye viewport and texture coordinates stay unchanged.
+A panel crossing the eye plane falls back to the full render area.
+
+The eye transfer keeps the clean world image for menus before drawing
+the vignette or HUD. With a UNORM source and an sRGB swapchain, the
+staging image already contains the required bytes. A non-world frame
+that reuses this image first preserves that scene. The Android renderer
+can also clear an entire attachment at the start of a pass. Partial
+clears and clears inside a pass retain their original draw order.
+Set `SKYRECOMP_NO_TILE_CLEAR=1` to compare the original clear path.
+
+The Android stereo path lists UNORM and sRGB views for single-level,
+single-sample RGBA8/BGRA8 eye and HUD images. The driver can plan the
+image layout around those views. Allocation retries without the list
+if needed. Set `LARECOMP_VK_FORMAT_LIST=0` for the unrestricted path.
+The broader `=1` diagnostic also affects other color textures.
+
+When the eyes share an unmodified vertex stream, the second replay can
+reuse the first upload even in a list with depth targets. The original
+per-command, address, size and lifetime checks still apply. Depth and
+shadow uniforms are uploaded independently. `SKYRECOMP_VR_NO_EYE_MEMO=1`
+disables the existing reuse table for comparison.
+
+In a short Quest 3 test at 72 Hz with fixed 1680×1760 eyes, 4× anisotropic
+filtering, no foveation and the watercolor filter off, the first-person
+view after the opening camera move averaged 33.1 FPS before these
+changes and 60.3 FPS afterwards. Median GPU time was 29.4 and 15.8 ms
+respectively. The 95th percentile frame interval fell from 35.9 to
+18.2 ms. Both exceed the 13.9 ms budget for 72 FPS. These diagnostics
+sampled the same stationary view at roughly 800 draws and 59 passes
+per frame. They do not predict the frame rate across the whole game.
+
+To compare builds, use the same save and camera, leave both controllers
+in the same position, and separate loading, standby and wake-up from
+active gameplay. Check menu transitions, the wrist HUD and both eyes.
+`SKYRECOMP_VR_PACE_TRACE=1` logs presentation costs. Run the bounds test
+with `clang -std=c11 -Iruntime/vr tools/test_vr_panel_bounds.c -lm -o /tmp/test_vr_panel_bounds && /tmp/test_vr_panel_bounds`.
+
 ### First person and camera comfort
 
 Quest prefers first person when the game supplies a valid player eye

@@ -352,19 +352,41 @@ static void create_image(NvnTexture *t, TexBackend *b) {
                             .extent = {tw, th, depth}, .mipLevels = levels, .arrayLayers = b->eye_layer ? 2 : layers,
                             .samples = (VkSampleCountFlagBits)samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage,
                             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
-    // (experiment) LARECOMP_VK_FORMAT_LIST=1: colour targets list the formats their views use (the format and its
-    // sRGB / UNORM twin) - a mutable format without a list keeps AMD from compressing them (DCC).
+    // Tell the driver exactly which views the stereo and HUD targets use.
+    // Other guest textures can be reinterpreted in more formats. Preserve
+    // their unrestricted views unless the global diagnostic is requested.
     static int flist = -1;
-    if (flist < 0) flist = getenv("LARECOMP_VK_FORMAT_LIST") != NULL;
+    if (flist < 0) {
+        const char *e = getenv("LARECOMP_VK_FORMAT_LIST");
+        flist = e && atoi(e) != 0;
+#ifdef __ANDROID__
+        if (!e && vr_requested()) flist = 2; // stereo and HUD targets only
+#endif
+    }
     VkFormat twins[2] = {vf, vf == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : vf == VK_FORMAT_R8G8B8A8_SRGB
                                                             ? VK_FORMAT_R8G8B8A8_UNORM : vf == VK_FORMAT_B8G8R8A8_UNORM
                                                             ? VK_FORMAT_B8G8R8A8_SRGB : vf == VK_FORMAT_B8G8R8A8_SRGB
                                                             ? VK_FORMAT_B8G8R8A8_UNORM : vf};
     VkImageFormatListCreateInfo fl = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
                                       .viewFormatCount = twins[1] == vf ? 1 : 2, .pViewFormats = twins};
-    if (flist && !depthfmt && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) ci.pNext = &fl;
+    // The HUD and wrist textures are unscaled, renderer-owned targets.
+    // Keep ordinary guest textures, depth, compressed and array views unrestricted.
+    const bool eye_color = (b->eye_layer || !t->addr) && t->target == 1 && layers == 1 && samples == 1 &&
+                           levels == 1 && twins[1] != vf && vk_format(t->format) == vf;
+    if ((flist == 1 || (flist == 2 && eye_color)) && !depthfmt && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        ci.pNext = &fl;
     VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE};
     VkResult r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
+    if (r != VK_SUCCESS && ci.pNext == &fl) {
+        // Retry the original format before considering a different format.
+        ci.pNext = NULL;
+        r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
+    }
+    if (r == VK_SUCCESS && ci.pNext == &fl && eye_color) {
+        static bool logged;
+        if (!logged) LOG("[vr] explicit eye colour views enabled (%u / %u)\n", twins[0], twins[1]);
+        logged = true;
+    }
     if (r != VK_SUCCESS) {
         LOG("[vk] image creation failed (%d): nvn fmt %#x %ux%ux%u target %u\n", r, t->format, t->width, t->height, t->depth, t->target);
         // Any format list chained above describes the failed format, not RGBA8.

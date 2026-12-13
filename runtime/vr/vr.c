@@ -182,6 +182,7 @@ static struct {
     bool copied;    // both eye layers were recorded: submit the projection layer
     uint32_t image;
     bool hud_acquired, hud_copied;  // the HUD panel's swapchain image: acquired / recorded (submit the quad layer)
+    bool hud_in_eyes;              // HUD is sampled directly, without a separate compositor layer
     bool hud_opaque;                // full-screen 2D: the panel opaque, in front of the frozen world
     bool frozen_used;               // the eyes show the frozen world (vr_freeze_world): its poses go in the layer
     uint32_t hud_image;
@@ -956,6 +957,9 @@ static VkImage frozen;                  // the swapchain's format, 2 layers: the
 static VkDeviceMemory frozen_memory;
 static XrView frozen_views[2];
 static bool frozen_valid, frozen_failed, freeze_next, frame_3d_next;
+// Both intermediates stay in TRANSFER_SRC after their first write. Keep
+// the last clean scene in the one used for that frame's colour conversion.
+static bool frozen_in_staging, staging_ready, frozen_ready;
 
 void vr_freeze_world(bool freeze, bool frame_is_3d) { freeze_next = freeze; frame_3d_next = frame_is_3d; }
 // A prerendered cutscene (device.c): the eyes dark, the HUD panel (the video) larger and held still - a cinema.
@@ -971,6 +975,7 @@ static void frozen_destroy(void) {
     frozen = VK_NULL_HANDLE;
     frozen_memory = VK_NULL_HANDLE;
     frozen_valid = frozen_failed = false;
+    frozen_in_staging = staging_ready = frozen_ready = false;
 }
 
 static bool frozen_create(void) {
@@ -1065,16 +1070,13 @@ bool vr_record_eye_copies(void *command_buffer, void *left_image, void *right_im
         frame.copied = true;
         return true;
     }
+    const VkImageCopy pair = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
+                              .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .extent = {eye_width, eye_height, 1}};
     if (freeze && frozen_valid) {  // (vr_freeze_world: the last 3D frame again, with its poses)
-        barrier(cb, frozen, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
         barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        const VkImageCopy copy = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
-                                  .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .extent = {eye_width, eye_height, 1}};
-        vkCmdCopyImage(cb, frozen, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-        barrier(cb, frozen, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdCopyImage(cb, frozen_in_staging ? staging : frozen, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &pair);
         barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
@@ -1096,15 +1098,37 @@ bool vr_record_eye_copies(void *command_buffer, void *left_image, void *right_im
         LOG("[vr] eye copy: game image format %u -> swapchain format %d (%s): %s\n", source_format, swapchain_format,
             dst_srgb ? "sRGB" : "linear", direct ? "blit" : "raw copy through a staging image (no second gamma encoding)");
     }
-    VkImage blit_dst = direct ? dst : staging;
+    // Preserve the unmodified scene before drawing the HUD or vignette. When the
+    // compositor needs a byte copy anyway, the staging image already holds it.
+    const bool keep = !freeze && frame_3d && vk_hud_layer_enabled() && (!direct || frozen_create());
+    if (!direct && !keep && frozen_valid && frozen_in_staging) {
+        // A non-world frame needs the staging image. Save the scene once
+        // on this transition instead of copying both eyes on every frame.
+        if (frozen_create()) {
+            barrier(cb, frozen, frozen_ready ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdCopyImage(cb, staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, frozen,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &pair);
+            barrier(cb, frozen, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            frozen_ready = true;
+            frozen_in_staging = false;
+        } else frozen_valid = false;
+    }
+    // A direct blit can target the swapchain-format snapshot first. No
+    // transfer-source usage is required from the OpenXR swapchain.
+    VkImage blit_dst = !direct ? staging : keep ? frozen : dst;
     // (every layer: an eye may be layer 1 of an image holding both - textures.c eye layers)
     eye_barrier_layers(cb, src[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                        VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_REMAINING_ARRAY_LAYERS);
     if (src[1] != src[0])
         eye_barrier_layers(cb, src[1], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_REMAINING_ARRAY_LAYERS);
-    if (!direct) barrier(cb, staging, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (blit_dst != dst) {
+        const bool ready = direct ? frozen_ready : staging_ready;
+        barrier(cb, blit_dst, ready ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    }
     barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
     // The game image fills the eye image whole: its projection already maps the headset's frustum to [-1, 1], so
@@ -1127,26 +1151,15 @@ bool vr_record_eye_copies(void *command_buffer, void *left_image, void *right_im
     if (src[1] != src[0])
         eye_barrier_layers(cb, src[1], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
                            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, VK_REMAINING_ARRAY_LAYERS);
-    if (!direct) {
-        barrier(cb, staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+    if (blit_dst != dst) {
+        barrier(cb, blit_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-        const VkImageCopy copy = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
-                                  .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
-                                  .extent = {eye_width, eye_height, 1}};
-        vkCmdCopyImage(cb, staging, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        vkCmdCopyImage(cb, blit_dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &pair);
+        if (direct) frozen_ready = true;
+        else staging_ready = true;
     }
-    // The frozen world (vr_freeze_world): this 3D frame's eyes, kept with their poses. (Not a frame that is itself
-    // full-screen 2D: its eye images hold the flat screen.)
-    if (!freeze && frame_3d && vk_hud_layer_enabled() && frozen_create()) {
-        barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
-                VK_ACCESS_2_TRANSFER_READ_BIT);
-        barrier(cb, frozen, frozen_valid ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-        const VkImageCopy copy = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
-                                  .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .extent = {eye_width, eye_height, 1}};
-        vkCmdCopyImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, frozen, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
-        barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
-                VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    if (keep) {
+        frozen_in_staging = !direct;
         frozen_views[0] = frame.views[0];
         frozen_views[1] = frame.views[1];
         frozen_valid = true;
@@ -1381,7 +1394,24 @@ bool vr_record_view_fade(void *command_buffer, const float rgba[4]) {
 }
 
 bool vr_record_hud_copy(void *command_buffer, void *hud_image, uint32_t w, uint32_t h, bool flip_y, bool opaque) {
-    if (!vr_stereo_active() || frame.hud_acquired || !command_buffer || !hud_image || !w || !h || !hud_create()) return false;
+    if (!vr_stereo_active() || frame.hud_acquired || frame.hud_in_eyes || !command_buffer || !hud_image || !w || !h) return false;
+#ifdef __ANDROID__
+    // device.c samples the original texture for both eyes and both wrists.
+    // In that path no quad is submitted, so there is no image to acquire,
+    // wait for, populate or release. Retain the separate quad as a fallback.
+    if (frame.begun && frame.stereo && frame.acquired && frame.copied && !getenv("SKYRECOMP_VR_PANEL_QUAD")) {
+        frame.hud_in_eyes = true;
+        frame.hud_opaque = opaque;
+        VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT};
+        VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        vkCmdPipelineBarrier2(command_buffer, &dep);
+        return true;
+    }
+#endif
+    if (!hud_create()) return false;
     static int acquire_logged, wait_logged;
     XrSwapchainImageAcquireInfo ai = {.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
     if (!xr_frame_ok(p_xrAcquireSwapchainImage(hud_swapchain, &ai, &frame.hud_image), "xrAcquireSwapchainImage (HUD)",
@@ -2070,7 +2100,7 @@ bool vr_wrist_elements(void) { return atomic_load(&g_wrist_elements); }  // (exe
 static void build_layers(void) {
     if (fl.built) return;
     fl.built = true;
-    fl.panel_in_eyes = false;
+    fl.panel_in_eyes = frame.hud_in_eyes;
     for (uint32_t eye = 0; eye < 2; eye++)
         fl.pv[eye] = (XrCompositionLayerProjectionView){
             .type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW,
@@ -2083,7 +2113,7 @@ static void build_layers(void) {
     fl.proj = frame.acquired && frame.copied;
     // The HUD panel (vr_record_hud_copy): over the eyes, blended by its (premultiplied) alpha; opaque for a
     // full-screen 2D frame (the map), in front of the frozen world.
-    fl.hud = frame.hud_acquired && frame.hud_copied;
+    fl.hud = frame.hud_in_eyes || (frame.hud_acquired && frame.hud_copied);
     const float hud_w = 1.6f * g_vr_hud_config.hud_scale * hud_size_factor();
     fl.quad = (XrCompositionLayerQuad){.type = XR_TYPE_COMPOSITION_LAYER_QUAD, .space = local_space,
                                        .layerFlags = frame.hud_opaque ? 0 : XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT,
