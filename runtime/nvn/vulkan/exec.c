@@ -14,6 +14,7 @@
 #endif
 
 #include "../../kernel.h"
+#include "index_bounds.h"
 #include "shaders.h"
 #include "vk.h"
 #include "../../vr/vr_fade.h"
@@ -2008,6 +2009,7 @@ static void clear(int index, int kind, const void *color, uint32_t mask, bool de
 #define MAX_BIND 96
 typedef struct {
     ShaderInfo *vi, *fi;
+    uint64_t fs_hash;  // same lifetime as the translated fragment shader
     uint64_t code[2], cmax[2];  // translation inputs (copied: translated on the translator thread)
     ShaderKey vkey, fkey;
     VkShaderModule vs, fs;
@@ -2064,6 +2066,12 @@ static void compile_program(void *arg) {
     atomic_store(&p->state, p->vs && p->fs ? 1 : 2);
 }
 
+static uint64_t hmix(uint64_t h, const void *p, size_t n) {
+    const uint8_t *b = p;
+    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
+    return h;
+}
+
 static void translate_program(void *arg) {
     Prog *p = arg;
     maxwell_gmem_base = HEAP_BASE;
@@ -2085,6 +2093,7 @@ static void translate_program(void *arg) {
         atomic_store(&p->state, 2);
         return;
     }
+    if (p->code[1]) p->fs_hash = hmix(1469598103934665603ull, (const void *)(uintptr_t)(p->code[1] + 0x30), 0x200);
     p->vs_uses_vid = strstr(p->vi->msl, "gl_VertexIndex") != NULL;
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
@@ -2321,12 +2330,6 @@ static uint64_t hash_words(uint64_t h, const void *p, size_t n) {
     for (; n >= 8; n -= 8, b += 8) { uint64_t w; memcpy(&w, b, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
     for (; n; n--, b++) { h = (h ^ *b) * 0x100000001B3ull; }
     return h ^ (h >> 32);
-}
-
-static uint64_t hmix(uint64_t h, const void *p, size_t n) {
-    const uint8_t *b = p;
-    for (size_t i = 0; i < n; i++) { h ^= b[i]; h *= 0x100000001B3ull; }
-    return h;
 }
 
 static VkPrimitiveTopology topo_class_base(uint8_t c) {
@@ -3847,27 +3850,35 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
         w[n].pBufferInfo = &bi[n];
         n++;
     }
-    DescriptorKeyItem key[MAX_BIND] = {0};
-    for (int i = 0; i < n; i++) {
-        key[i].binding = w[i].dstBinding;
-        key[i].type = w[i].descriptorType;
-        if (w[i].pBufferInfo) {
-            key[i].buffer = w[i].pBufferInfo->buffer;
-            key[i].offset = w[i].pBufferInfo->offset;
-            key[i].range = w[i].pBufferInfo->range;
-        }
-        if (w[i].pImageInfo) {
-            key[i].sampler = w[i].pImageInfo->sampler;
-            key[i].view = w[i].pImageInfo->imageView;
-            key[i].image_layout = w[i].pImageInfo->imageLayout;
-        }
-    }
     static int cache_enabled = -1;
     if (cache_enabled < 0) cache_enabled = getenv("LARECOMP_VK_NO_DESCRIPTOR_CACHE") ? 0 : 1;
-    const bool cache = cache_enabled && !p->mv;  // (the key holds element 0 only)
-    const uint64_t hash = cache ? descriptor_hash(layout, key, (uint32_t)n) : 0;
-    VkDescriptorSet ds = cache ? descriptor_cache_find(layout, key, (uint32_t)n, hash) : VK_NULL_HANDLE;
+    bool cache = cache_enabled && !p->mv;  // the key holds element 0 only
+#ifdef __ANDROID__
+    // Per-draw uniform offsets make almost every graphics set unique on Quest.
+    // Avoid building, zeroing and hashing a key for a set we will not reuse.
+    if (stage != 5 && vr_running()) cache = false;
+#endif
+    DescriptorKeyItem key[MAX_BIND];
+    uint64_t hash = 0;
+    VkDescriptorSet ds;
     if (cache) {
+        memset(key, 0, n * sizeof *key);
+        for (int i = 0; i < n; i++) {
+            key[i].binding = w[i].dstBinding;
+            key[i].type = w[i].descriptorType;
+            if (w[i].pBufferInfo) {
+                key[i].buffer = w[i].pBufferInfo->buffer;
+                key[i].offset = w[i].pBufferInfo->offset;
+                key[i].range = w[i].pBufferInfo->range;
+            }
+            if (w[i].pImageInfo) {
+                key[i].sampler = w[i].pImageInfo->sampler;
+                key[i].view = w[i].pImageInfo->imageView;
+                key[i].image_layout = w[i].pImageInfo->imageLayout;
+            }
+        }
+        hash = descriptor_hash(layout, key, (uint32_t)n);
+        ds = descriptor_cache_find(layout, key, (uint32_t)n, hash);
         if (ds) {
             stat_descriptor_hits++;
             return ds;
@@ -4495,8 +4506,7 @@ static bool hud_route(Prog *pr, bool mv) {
         if (aim) return aim > 0;
     }
     const uint64_t fr1 = renderer_present_count() + 1;
-    const uint64_t fs = st.program ? st.program->stages[1].code_addr : 0;
-    const uint64_t fs_hash = fs ? hmix(1469598103934665603ull, (const void *)(uintptr_t)(fs + 0x30), 0x200) : 0;
+    const uint64_t fs_hash = pr->fs_hash;
     // Static layout layers include the void dialogue's patterned purple background. They must follow its text
     // onto the HUD; a shader-wide "void effect" exemption separated the box from its lettering. Screen-sized
     // backgrounds and scene-derived composites are classified by geometry/provenance instead.
@@ -4665,7 +4675,7 @@ static void draw_(CmdRec *r, bool indexed) {
         st.viewport[0][2] >= st.rt.color[0]->width && st.viewport[0][3] >= st.rt.color[0]->height &&
         st.scissor[0][0] == 0 && st.scissor[0][1] == 0 &&
         st.scissor[0][2] >= st.rt.color[0]->width && st.scissor[0][3] >= st.rt.color[0]->height) {
-        const uint64_t fs_hash = hmix(1469598103934665603ull, (const void *)(uintptr_t)(pr->code[1] + 0x30), 0x200);
+        const uint64_t fs_hash = pr->fs_hash;
         float rgba[4];
         const float (*vertices)[3] = (const float (*)[3])(uintptr_t)(st.vbuf[0].addr + r->x[1] * 12);
         if (fs_hash == 0x8574d5dbe7039811ull && vr_fade_quad_color((const float *)(uintptr_t)st.ubuf[0][0].addr, vertices, rgba) && vr_view_fade_available()) {
@@ -4890,12 +4900,8 @@ static void draw_(CmdRec *r, bool indexed) {
         }
     }
     {   // fragment-shader hash: interior backdrop detection (widescreen), skip lists, item twinkle (renderer.m)
-        static uint64_t last_fs, last_hash;
+        const uint64_t last_hash = pr->fs_hash;
         uint64_t fs = st.program->stages[1].code_addr;
-        if (fs != last_fs) {
-            last_fs = fs;
-            last_hash = fs ? hmix(1469598103934665603ull, (const void *)(uintptr_t)(fs + 0x30), 0x200) : 0;
-        }
         static uint64_t skip[16];
         static int nskip = -1;
         if (nskip < 0) {
@@ -5378,8 +5384,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
             } else {
                 ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
-                if (isz == 2) { const uint16_t *s = src; for (uint32_t i = 0; i < count; i++) if (s[i] > max_index && s[i] != (uint16_t)restart) max_index = s[i]; }
-                else { const uint32_t *s = src; for (uint32_t i = 0; i < count; i++) if (s[i] > max_index && s[i] != restart) max_index = s[i]; }
+                max_index = vk_index_max(src, count, isz, restart);
             }
         } else if (native) {  // 8-bit indices: widen to 16
             ib = vk_transient((uint64_t)count * 2 + 4, 4);
@@ -5422,8 +5427,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 continue;
             }
             if (scan_src) {  // copying after all: the index scan bounds the copy
-                if (scan_isz == 2) { const uint16_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != (uint16_t)scan_restart) max_index = q[i]; }
-                else { const uint32_t *q = scan_src; for (uint32_t i = 0; i < icount; i++) if (q[i] > max_index && q[i] != scan_restart) max_index = q[i]; }
+                max_index = vk_index_max(scan_src, icount, scan_isz, scan_restart);
                 max_index += 1;
                 if (base_vertex > 0) max_index += (uint32_t)base_vertex;
                 scan_src = NULL;

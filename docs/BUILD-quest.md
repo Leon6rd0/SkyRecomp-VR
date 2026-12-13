@@ -228,6 +228,37 @@ respectively. The 95th percentile frame interval fell from 35.9 to
 sampled the same stationary view at roughly 800 draws and 59 passes
 per frame. They do not predict the frame rate across the whole game.
 
+### Quest replay cost and stereo options
+
+During Android VR playback, graphics draws bypass the descriptor set
+cache. Around seven of 1,600 sets per frame were reused in the scene
+above. A different uniform buffer offset already makes a different key.
+Compute retains the cache. The fragment identifier now lives with the
+translated program. Vertex and index uploads still use the original
+restart rules, with a maximum-index reduction that can run in parallel
+on ARM64.
+
+Keep separate eye passes for normal play. With
+`SKYRECOMP_VR_MULTIVIEW=1`, the Android shader rewriter specializes the
+two eye bodies to use constant descriptor indices. This avoids a severe
+slowdown on the tested Adreno driver, but the first-person scene still
+averaged about 50 FPS. This option also takes more time to compile shaders
+on first use.
+
+In a separate test, going from 1.00 to 0.97 or 0.90 activated the FSR
+upscaler. Those two samples averaged 47.3 and 47.8 FPS. Returning to 1.00
+restored 60.6 FPS. This build leaves the resolution, filtering and
+foveation choices unchanged.
+
+Run the index scan and shader rewrite checks from the repository root.
+
+```sh
+clang -std=c11 -O2 -Iruntime/nvn/vulkan tools/test_index_bounds.c -o /tmp/test_index_bounds
+/tmp/test_index_bounds
+clang -std=c11 -D__ANDROID__ -Iruntime/nvn/vulkan tools/test_multiview_static.c runtime/nvn/vulkan/multiview.c -o /tmp/test_mv_static
+/tmp/test_mv_static
+```
+
 To compare builds, use the same save and camera, leave both controllers
 in the same position, and separate loading, standby and wake-up from
 active gameplay. Check menu transitions, the wrist HUD and both eyes.

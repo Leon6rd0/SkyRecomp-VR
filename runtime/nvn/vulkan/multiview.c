@@ -115,5 +115,33 @@ char *vk_multiview_glsl(const char *src) {
         p = nl + 1;
     }
     if (out.bad || !version_done) { free(out.p); return NULL; }
+#ifdef __ANDROID__
+    // The translator emits main last. Only specialize that body, leaving
+    // declarations and shared helpers (including textureSize) outside.
+    // On Adreno the dynamically-indexed uniform arrays can serialize reads.
+    const char *entry = strstr(out.p, "void main() {");
+    if (entry && strstr(entry, "[gl_ViewIndex]") && !strstr(out.p, "void leftEye") && !strstr(out.p, "void rightEye")) {
+        Buf spec = {0};
+        put(&spec, out.p, (size_t)(entry - out.p));
+        for (int eye = 0; eye < 2; eye++) {
+            puts_(&spec, eye ? "void rightEye" : "void leftEye");
+            const char *body = entry + strlen("void main");
+            const char *next;
+            while ((next = strstr(body, "[gl_ViewIndex]"))) {
+                put(&spec, body, (size_t)(next - body));
+                puts_(&spec, eye ? "[1]" : "[0]");
+                body = next + strlen("[gl_ViewIndex]");
+            }
+            puts_(&spec, body);
+            puts_(&spec, "\n");
+        }
+        puts_(&spec, "void main() { if (gl_ViewIndex == 0) leftEye(); else rightEye(); }\n");
+        if (!spec.bad) {
+            free(out.p);
+            return spec.p;
+        }
+        free(spec.p);
+    }
+#endif
     return out.p;
 }
