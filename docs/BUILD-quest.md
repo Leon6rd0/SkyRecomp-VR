@@ -298,6 +298,33 @@ resolution_scale = 1.00
 To prioritize frame rate again, set `dynamic_resolution = true`.
 The vignette and texture filtering can be configured independently.
 
+### Quest Touch controls
+
+Press the right thumbstick for the game's X button. In first person,
+a horizontal flick turns once in snap mode. Recenter the stick before
+turning again. Up and down select the D-pad without turning. Smooth
+turning remains available in VR Options.
+
+Hold the left stick click for 0.6 seconds to toggle settings. Lightly
+squeeze either trigger to point, then press past 55% to click. Keep
+holding to drag. Release below 35% before clicking again. The settings
+overlay captures both sticks and triggers. After closing the overlay
+or regaining focus, release held controls before using them again.
+
+Reach for a door handle with either hand. Squeeze the grip, twist
+until you feel a click, then swing the door while holding the grip.
+The default mode also accepts A. Under **Door Opening**, **Handle
+Reach** sets the grab distance (20–60 cm, default 40) and **Handle
+Twist** sets the wrist angle (30–90 degrees, default 60). The
+corresponding `[VR]` keys are `door_reach_cm` and `door_turn_degrees`.
+
+Run the portable interaction checks from the project root.
+
+```sh
+clang -std=c11 -O2 -Iruntime/vr tools/test_vr_interaction.c -lm -o /tmp/test_interaction
+/tmp/test_interaction
+```
+
 ### Stability checks
 
 - The guest address range is virtual memory. Compare Android process PSS

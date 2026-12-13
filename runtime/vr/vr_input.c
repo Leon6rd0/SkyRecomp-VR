@@ -23,6 +23,8 @@
 #include "vr_xr.h"
 #include "vr_internal.h"
 #include "vr_settings.h"
+#include "vr_rig.h"
+#include "vr_interaction.h"
 #include "nvn/vulkan/JoyConTranslator.h"
 
 enum {
@@ -76,7 +78,7 @@ static const Binding touch_bindings[] = {
     {ACT_LEFT_STICK, L("thumbstick")}, {ACT_LSTICK, L("thumbstick/click")}, {ACT_ZL, L("trigger/value")},
     {ACT_L, L("squeeze/value")}, {ACT_MINUS, L("x/click")}, {ACT_PLUS, L("y/click")}, {ACT_LEFT_AIM, L("aim/pose")},
     {ACT_LEFT_GRIP, L("grip/pose")},
-    {ACT_RIGHT_STICK, R("thumbstick")}, {ACT_ZR, R("trigger/value")},
+    {ACT_RIGHT_STICK, R("thumbstick")}, {ACT_X, R("thumbstick/click")}, {ACT_ZR, R("trigger/value")},
     {ACT_R, R("squeeze/value")}, {ACT_A, R("a/click")}, {ACT_B, R("b/click")}, {ACT_RIGHT_AIM, R("aim/pose")},
     {ACT_RIGHT_GRIP, R("grip/pose")}, HAPTICS,
 };
@@ -209,7 +211,7 @@ static void haptic(int hand, float amplitude, float ms) {
 //    lets go under 0.35; that hand's stick scrolls; B closes the menu; a click on the panel buzzes;
 //  - whatever is held when the menu closes stays hidden from the game until released (the closing click doesn't
 //    swing the sword).
-static void menu_input(SkyVrControllers *s) {
+static bool menu_input(SkyVrControllers *s) {
     extern bool menu_is_open(void), menu_input_captured(void);
     extern void menu_vr_close(void), menu_vr_toggle(void);
     extern bool vr_menu_ray(float *u, float *v, bool *click);
@@ -218,21 +220,24 @@ static void menu_input(SkyVrControllers *s) {
     const double now = SDL_GetTicksNS() / 1e9;
     static bool stick_was, stick_pending, b_was;
     static double stick_down_at, pulse_until;
-    static int hand = 1;
-    static bool down, was_captured;
+    static VrMenuPointer pointer = {.hand = 1};
+    static bool was_captured, refocus, wait_stick;
     static uint32_t latch_buttons;
     static bool latch_trigger[2], latch_grip[2], latch_stick[2];
 
     // Losing focus during a press is not a tap. Cancel the pending gesture
     // before processing the neutral state and releasing the menu pointer.
     if (!s->active) {
-        stick_was = stick_pending = b_was = down = false;
+        stick_was = stick_pending = b_was = false;
+        pointer = (VrMenuPointer){.hand = 1};
+        refocus = wait_stick = true;
         pulse_until = 0;
         atomic_store(&g_pointer_held, false);
     }
 
     // Left stick click: hold toggles the settings menu, a tap goes to the game on release.
-    const bool stick = (s->buttons & SKY_JC_LSTICK) != 0;
+    if (s->active && !(s->buttons & SKY_JC_LSTICK)) wait_stick = false;
+    const bool stick = !wait_stick && (s->buttons & SKY_JC_LSTICK) != 0;
     if (stick && !stick_was) stick_pending = true, stick_down_at = now;
     if (stick_pending && stick && now - stick_down_at >= 0.6) {
         stick_pending = false;
@@ -248,27 +253,16 @@ static void menu_input(SkyVrControllers *s) {
     if (now < pulse_until) s->buttons |= SKY_JC_LSTICK;
 
     const bool b = (s->buttons & SKY_JC_B) != 0;  // (OpenXR bypasses SDL, where the menu gets its Back)
-    if (b && !b_was && menu_is_open()) menu_vr_close();
+    if (b && !refocus && !b_was && menu_is_open()) menu_vr_close();
     b_was = b;
 
     const bool captured = menu_input_captured();
-    if (captured) {
-        const float trig[2] = {s->zl, s->zr};
-        for (int h = 0; h < 2; h++)  // (the pointer follows the hand that pulls its trigger)
-            if (h != hand && !down && trig[h] > 0.55f && s->hand[h].tracked) hand = h;
-        const bool was_down = down;
-        if (!down && trig[hand] > 0.55f) down = true;
-        else if (down && trig[hand] < 0.35f) down = false;
-        float u, v;
-        bool click;
-        if (down && !was_down && vr_menu_ray(&u, &v, &click)) haptic(hand, 0.25f, 15);
-        atomic_store(&g_vr_right_trigger, down);
-        atomic_store(&g_vr_right_stick_y, s->stick[hand][1]);
-    } else {
-        down = false;
-        atomic_store(&g_vr_right_trigger, false);
-        atomic_store(&g_vr_right_stick_y, 0.0f);
-        if (was_captured) {  // (just closed: hold back what is still pressed)
+    const float pulls[2] = {s->zl, s->zr};
+    const bool tracked[2] = {s->hand[0].tracked, s->hand[1].tracked};
+    const bool press = captured && s->active && vr_menu_press(&pointer, pulls, tracked);
+    if (!captured) {
+        pointer = (VrMenuPointer){.hand = 1};  // the game's panel uses the right hand
+        if (was_captured || refocus) {  // held through menu closing or headset resume
             latch_buttons = s->buttons;
             latch_trigger[0] = s->zl > 0.2f, latch_trigger[1] = s->zr > 0.2f;
             latch_grip[0] = s->l > 0.2f, latch_grip[1] = s->r > 0.2f;
@@ -286,36 +280,59 @@ static void menu_input(SkyVrControllers *s) {
             }
         }
     }
+    if (s->active) refocus = false;
     was_captured = captured;
+    const int hand = pointer.hand;
     // The pointer is held still while the trigger is being pulled (pulling it tilts the controller: the press would
     // land beside where it aimed), and its small tremor is smoothed: tiny turns are followed gradually, quick ones
     // at once.
     static float aim_q[4];
     static int aim_hand = -1;
+    static double last_aim, steady_until;
     const SkyVrHand *ah = &s->hand[hand];
     if (!s->active || !ah->tracked) {
         aim_hand = -1;
+        pointer.down = false;
+        atomic_store(&g_vr_right_trigger, false);
+        atomic_store(&g_vr_right_stick_y, 0.0f);
+        atomic_store(&g_pointer_held, false);
         atomic_store(&g_pointer_hand, -1);
         vr_pointer_set_aim(false, ah->orientation, ah->position);
-        return;
+        return captured;
     }
-    const float pull = hand ? s->zr : s->zl;
-    const bool held = captured && !down && pull > 0.08f && aim_hand == hand;
+    // Keep the last hover point through the press edge. A held press may
+    // drag from the following sample. A hand switch must publish its own ray.
+    // A light pull can steer indefinitely. Briefly steady the pointer
+    // near the click threshold and allow dragging after the click edge.
+    if (!captured || aim_hand != hand || pulls[hand] < 0.35f) steady_until = 0;
+    else if (!steady_until) steady_until = now + 0.075;
+    const bool held = captured && !pointer.down && (press || now < steady_until) && aim_hand == hand;
     atomic_store(&g_pointer_held, held);
     atomic_store(&g_pointer_hand, hand);
-    if (held) return;  // (held: the last aim stays)
-    const float *q = ah->orientation;
-    if (aim_hand != hand) memcpy(aim_q, q, sizeof aim_q), aim_hand = hand;
-    float dot = aim_q[0] * q[0] + aim_q[1] * q[1] + aim_q[2] * q[2] + aim_q[3] * q[3];
-    const float sign = dot < 0 ? -1.0f : 1.0f;
-    dot = fminf(1.0f, fabsf(dot));
-    const float angle = 2 * acosf(dot);  // (radians turned since the smoothed aim)
-    const float a = fminf(1.0f, fmaxf(0.12f, angle / 0.035f));
-    float l = 0;
-    for (int i = 0; i < 4; i++) aim_q[i] += (q[i] * sign - aim_q[i]) * a, l += aim_q[i] * aim_q[i];
-    l = sqrtf(l);
-    for (int i = 0; i < 4; i++) aim_q[i] /= l;
-    vr_pointer_set_aim(true, aim_q, ah->position);
+    if (!held) {
+        const float *q = ah->orientation;
+        if (aim_hand != hand || now - last_aim > 0.15) memcpy(aim_q, q, sizeof aim_q);
+        aim_hand = hand;
+        float dot = aim_q[0] * q[0] + aim_q[1] * q[1] + aim_q[2] * q[2] + aim_q[3] * q[3];
+        const float sign = dot < 0 ? -1.0f : 1.0f;
+        dot = fminf(1.0f, fabsf(dot));
+        const float angle = 2 * acosf(dot);  // (radians turned since the smoothed aim)
+        const float a = vr_pointer_blend(angle, (float)(now - last_aim));
+        last_aim = now;
+        float l = 0;
+        for (int i = 0; i < 4; i++) aim_q[i] += (q[i] * sign - aim_q[i]) * a, l += aim_q[i] * aim_q[i];
+        l = sqrtf(l);
+        for (int i = 0; i < 4; i++) aim_q[i] /= l;
+        vr_pointer_set_aim(true, aim_q, ah->position);
+    }
+    if (press) {
+        float u, v;
+        pointer.down = vr_menu_ray(&u, &v, NULL);
+        if (pointer.down) haptic(hand, 0.25f, 15);
+    }
+    atomic_store(&g_vr_right_trigger, captured && pointer.down);
+    atomic_store(&g_vr_right_stick_y, captured ? s->stick[hand][1] : 0.0f);
+    return captured;
 }
 
 // (vr_controls.c, game thread) The pointing hand where it will be at `time` (this session's last space): the menu
@@ -422,15 +439,30 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
                                r->position[0], r->position[1], r->position[2]};
         vr_rig_set_aim(s.active && r->tracked, pose);
     }
-    menu_input(&s);
-    static int held;  // right stick d-pad direction (1 up, -1 down)
-    if (!s.active) held = 0;
-    else {  // pushed past 0.6, let go below 0.4
-        const float x = s.stick[1][0], y = s.stick[1][1];
-        if (!held && fabsf(y) > 0.6f && fabsf(y) > fabsf(x)) held = y > 0 ? 1 : -1;
-        else if (held && held * y < 0.4f) held = 0;
-        if (held) s.buttons |= held > 0 ? SKY_JC_UP : SKY_JC_DOWN;
-        s.stick[1][1] = 0;
+    const bool captured = menu_input(&s);
+    if (captured) {
+        // The overlay has already sampled its pointer and scroll input.
+        // Stop local gestures too, before the game-thread input filter.
+        s.buttons = 0;
+        s.zl = s.zr = s.l = s.r = 0;
+        memset(s.stick, 0, sizeof s.stick);
+    }
+    extern bool player_eye(float eye[3]);
+    const bool in_world = s.active && !captured && !paused && player_eye(NULL);
+    const bool vr_turning = in_world && g_vr_config.turn_mode != 2 && g_vr_config.view_mode == 1;
+    VrRigAnchor follow;
+    const bool theatre = vr_turning && (vr_rig_settling() || vr_rig_follow_anchor(&follow));
+    static VrRightStick right;
+    const bool right_used = fabsf(s.stick[1][0]) > 0.25f || fabsf(s.stick[1][1]) > 0.25f;
+    VrStickOutput intent = vr_stick_step(&right, s.stick[1][0], s.stick[1][1], time,
+        vr_turning ? g_vr_config.turn_mode : 2, g_vr_config.snap_turn_angle,
+        g_vr_config.smooth_turn_speed, !s.active || captured || theatre);
+    if (intent.dpad) s.buttons |= intent.dpad > 0 ? SKY_JC_UP : SKY_JC_DOWN;
+    s.stick[1][0] = intent.camera;
+    s.stick[1][1] = 0;
+    if (intent.degrees != 0) {
+        extern void vr_turn(float radians);
+        vr_turn(intent.degrees * (float)(M_PI / 180.0));
     }
     {   // The game walks Link relative to its own camera; in the headset the player looks around with the head.
         // During gameplay the left stick is turned by how far the eyes look from the game camera: forward walks
@@ -438,9 +470,8 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
         // SKYRECOMP_VR_STICK_FOLLOWS=camera: the game's own (as before).
         static int mode = -1;
         if (mode < 0) { const char *e = getenv("SKYRECOMP_VR_STICK_FOLLOWS"); mode = e && !strcmp(e, "camera") ? 0 : 1; }
-        extern bool player_eye(float eye[3]);
         extern float vr_rig_view_yaw(void);
-        if (mode && s.active && !paused && player_eye(NULL)) {
+        if (mode && in_world && !theatre) {
             // VR Options > Movement Direction: the head, or where the left / right controller points (the head
             // while that controller points too steeply up or down, or isn't tracked)
             extern bool vr_rig_pointing_yaw(const float reference[4], const float q[4], float *yaw);
@@ -455,20 +486,20 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
         // (a menu over the live world - Gear, map: the left stick walked Link behind it; menus pick with the pointer)
         extern bool vr_world_menu_active(void);
         if (paused && vr_world_menu_active()) s.stick[0][0] = s.stick[0][1] = 0;
-        // VR Options > Door Opening: at a door (Link's action 0x6a, hle/player.c), grab with a grip, turn the wrist at
-        // least 90 degrees and pull the hand back 12 cm: A is pressed for the game, which plays its own door sequence
-        // (the next room loads, the door closes behind him). Buzz on the grab and when the turn is far enough.
+        // A door grab starts on a fresh squeeze near a handle. Twist to
+        // unlatch, then swing about the hinge. Ownership ends on release.
         {
             extern int player_action(void);
-            static int hand = -1, press = 0;
-            static bool opening;  // (the game's door sequence started under the hand: it keeps holding the door)
-            static float q0[4], p0[3];
-            static bool turned;
-            static int loose;          // (frames the grip has been nearly let go: a held grip's force wavers)
-            static float best_turn, best_pull;
+            static int hand = -1;
+            static bool opening, turned, rattled, a0_set;
+            static float q0[4], p0[3], best_turn, best_pull;
+            static int64_t loose_since;
+            static bool squeezed[2], consumed[2];
             extern bool door_at(void);
-            const bool at_door = !paused && door_at();
-            const bool gesture = g_vr_config.door_mode != 2;
+            const bool interactive = s.active && !captured && !paused;
+            const bool at_door = interactive && door_at();
+            const bool gesture = interactive && g_vr_config.door_mode != 2;
+            const float threshold = g_vr_config.door_turn_degrees * (float)(M_PI / 180.0);
             {   // (diagnostics) Link's action as it changes, and each grip squeeze
                 static int last_action = -2;
                 static bool last_grip[2];
@@ -489,15 +520,23 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
             extern bool door_handle(float w[3]);
             extern bool vr_rig_controller_world(int side, float w[3]);
             extern float vr_rig_units_per_metre(void);
-            float handle[3], cw[3];
+            float handle[3] = {0}, cw[3] = {0};
             const bool have_handle = (at_door || opening) && gesture && door_handle(handle);
-            const float reach = 0.40f * vr_rig_units_per_metre();
-            bool near[2] = {!have_handle, !have_handle};  // (no handle found: any grab, as before)
+            if (!have_handle) hand = -1, opening = false;
+            const float units = vr_rig_units_per_metre();
+            const float reach = g_vr_config.door_reach_cm * 0.01f * units;
+            bool near[2] = {false, false}, fresh[2];
+            float distance2[2] = {INFINITY, INFINITY};
             static bool hovering[2];
             float near_face[2] = {0, 0};  // (which of the door's two handles each hand is nearer - either can be held)
             extern bool door_handle_on(float face, float w[3]);
             for (int h = 0; h < 2; h++) {
-                if (have_handle && vr_rig_controller_world(h, cw)) {
+                const bool tracked = interactive && s.hand[h].tracked && isfinite(grip[h]);
+                fresh[h] = tracked && !squeezed[h] && grip[h] >= 0.55f;
+                if (!tracked || fresh[h]) squeezed[h] = true;
+                else if (grip[h] < 0.20f) squeezed[h] = false;
+                if (grip[h] < 0.20f) consumed[h] = false;
+                if (have_handle && tracked && vr_rig_controller_world(h, cw)) {
                     float best = 1e30f;
                     for (int f = 0; f < 2; f++) {
                         float hw[3];
@@ -506,7 +545,10 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
                         const float dx = cw[0] - hw[0], dy = cw[1] - hw[1], dz = cw[2] - hw[2], d2 = dx * dx + dy * dy + dz * dz;
                         if (d2 < best) best = d2, near_face[h] = face;
                     }
-                    near[h] = best < reach * reach;
+                    distance2[h] = best;
+                    // A small exit margin avoids buzzing at the boundary.
+                    const float radius = reach + (hovering[h] ? 0.04f * units : 0.0f);
+                    near[h] = best < radius * radius;
                 }
                 {   // (diagnostics) every half second at a door: the handle, each controller and its distance
                     static uint64_t next[2];
@@ -526,56 +568,53 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
                 }
             }
             if (at_door && gesture && hand < 0) {
-                for (int h = 0; h < 2 && hand < 0; h++)
-                    if (grip[h] > 0.5f && s.hand[h].tracked && near[h]) {
-                        extern float door_open(void);  // (an open door needs no turn: it is grabbed as it is)
-                        extern void door_set_handle_face(float face);
-                        door_set_handle_face(near_face[h]);  // (the handle this hand took - either face's)
-                        hand = h, turned = door_open() != 0.0f, loose = 0, best_turn = best_pull = 0;
-                        LOG("[door] grab (%s hand)\n", h ? "right" : "left");
-                        memcpy(q0, s.hand[h].orientation, sizeof q0), memcpy(p0, s.hand[h].position, sizeof p0);
-                        haptic(h, 0.3f, 20);
-                    }
-            } else if (hand >= 0 && ((loose = grip[hand] < 0.1f ? loose + 1 : 0) > 20 || !s.hand[hand].tracked)) {
+                const int h = vr_handle_pick(near, distance2, fresh);
+                if (h >= 0) {
+                    extern float door_open(void);
+                    extern void door_set_handle_face(float face);
+                    door_set_handle_face(near_face[h]);
+                    hand = h;
+                    consumed[h] = true;
+                    turned = fabsf(door_open()) > 0.01f;
+                    rattled = a0_set = false;
+                    loose_since = 0;
+                    best_turn = best_pull = 0;
+                    memcpy(q0, s.hand[h].orientation, sizeof q0);
+                    memcpy(p0, s.hand[h].position, sizeof p0);
+                    haptic(h, 0.3f, 20);
+                }
+            } else if (hand >= 0 && vr_handle_release(&loose_since, (int64_t)SDL_GetTicksNS(),
+                                                       grip[hand], s.hand[hand].tracked)) {
                 LOG("[door] let go: turned %.0f deg, pulled %.0f cm\n", best_turn * 57.2958f, best_pull * 100);
-                hand = -1;  // (let go: a third of a second under 10% - the door stays as it is)
-            } else if (hand >= 0) {
-                // the turn about the controller's own pointing axis since the grab: conj(q0) * q, its z (-forward) part
-                const float *q = s.hand[hand].orientation;
-                const float rw = q0[3] * q[3] + q0[0] * q[0] + q0[1] * q[1] + q0[2] * q[2];
-                const float rz = q0[3] * q[2] - q0[2] * q[3] - q0[0] * q[1] + q0[1] * q[0];
-                const float turn = fabsf(2.0f * atan2f(rz, rw));
+                hand = -1;
+                opening = false;
+            } else if (hand >= 0 && !loose_since) {
+                const float turn = vr_handle_twist(q0, s.hand[hand].orientation);
                 // a locked door: the handle turns, the door does not - the game's locked rattle, once per turn (turned back
                 // near the start, it can rattle again)
                 extern bool door_locked(void);
-                static bool rattled;
                 const bool locked = door_locked();
-                if (locked && !rattled && turn > (float)(M_PI / 2)) {
+                if (locked && !rattled && turn >= threshold) {
                     extern void door_sound_locked(void);
                     LOG("[door] locked: the handle turns, the door stays shut\n");
                     door_sound_locked(), haptic(hand, 0.9f, 60), rattled = true;
-                } else if (rattled && turn < (float)(M_PI / 6)) rattled = false;
-                if (!locked && !turned && turn > (float)(M_PI / 2)) turned = true, haptic(hand, 0.5f, 30);
+                } else if (rattled && turn < threshold * 0.4f) rattled = false;
+                if (!locked && !turned && turn >= threshold) turned = true, haptic(hand, 0.5f, 30);
                 // turned: the door follows the hand about its origin (hle/door.c) - the angle that keeps the
                 // handle under it, measured as atan2(-z, x) in the door's closed frame; open wide enough, the game's
                 // own sequence takes over (the next room loads)
                 extern bool door_local(const float p[3], float l[3]);
-                extern bool door_handle_local(float *x, float *z);
                 extern void door_set_open(float radians);
-                float hl[3], kx, kz;
+                float hl[3];
                 // (from where the hand is once the turn is done: grabbed up to 40 cm off the handle, and moved by the
                 // turn itself, the hand alone read as the door already well open)
                 static float a0, open0;
-                static bool a0_set;
-                static int a0_hand = -1;
                 extern float door_open(void);
                 extern float door_hinge_x(void);
-                if (!turned || a0_hand != hand) a0_set = false;  // (each grab measures from itself)
-                (void)kx, (void)kz;
-                if (turned && have_handle && vr_rig_controller_world(hand, cw) && door_local(cw, hl)) {
+                if (!locked && turned && have_handle && vr_rig_controller_world(hand, cw) && door_local(cw, hl)) {
                     // (about the hinge, not the door's middle; carried on from the angle it already had)
                     const float hx = hl[0] - door_hinge_x();
-                    if (!a0_set) a0 = atan2f(-hl[2], hx), open0 = door_open(), a0_set = true, a0_hand = hand;
+                    if (!a0_set) a0 = atan2f(-hl[2], hx), open0 = door_open(), a0_set = true;
                     float d = atan2f(-hl[2], hx) - a0;
                     while (d > (float)M_PI) d -= 2 * (float)M_PI;
                     while (d < -(float)M_PI) d += 2 * (float)M_PI;
@@ -595,43 +634,25 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
                         opening = true, haptic(hand, 0.6f, 40);
                     }
                 }
-                // the pull: how far the hand moved (level) since the grab - after the turn, at a door, any pull opens it
+                // Diagnostics only. The actual swing uses the angle about the hinge.
                 const float *pp = s.hand[hand].position;
                 const float pull = sqrtf((pp[0] - p0[0]) * (pp[0] - p0[0]) + (pp[2] - p0[2]) * (pp[2] - p0[2]));
                 best_turn = fmaxf(best_turn, turn), best_pull = fmaxf(best_pull, pull);
-                // (the door opens by being swung, above - no longer by a set pull distance: the turn alone moved
-                // the controller that far)
-                (void)pull;
             }
             {   // (vr_rig.c) the hand holding the handle is drawn on it
                 extern void vr_rig_door_grab(int side);
                 vr_rig_door_grab(have_handle ? hand : -1);
             }
             if (g_vr_config.door_mode == 1 && at_door) s.buttons &= ~(uint32_t)SKY_JC_A;  // (gesture only)
-            if (press > 0) press--, s.buttons |= SKY_JC_A;
             // (open wide, Link walks through the doorway by himself - hle/door.c door_step_tick - and it shuts behind him;
             // otherwise the door stays as it was left until he is far from it)
             // (at a door the grips are the gesture's, not the game's L / R: squeezed, they made Link leave the door)
-            if ((at_door && gesture) || hand >= 0) s.l = s.r = 0;
-        }
-        // VR Options > Turning: in 1st person the right stick turns the player (snap: a step per flick, smooth:
-        // continuously) instead of the game's camera.
-        if (g_vr_config.turn_mode != 2 && g_vr_config.view_mode == 1 && !paused && player_eye(NULL)) {
-            extern void vr_turn(float radians);
-            static bool armed = true;
-            static XrTime last;
-            const float x = s.stick[1][0];
-            const float dt = last && time > last ? fminf((float)(time - last) * 1e-9f, 0.1f) : 0.0f;
-            last = time;
-            const float deg = (float)(M_PI / 180.0);
-            if (g_vr_config.turn_mode == 0) {
-                if (armed && fabsf(x) > 0.7f) vr_turn((x > 0 ? 1.0f : -1.0f) * g_vr_config.snap_turn_angle * deg), armed = false;
-                else if (fabsf(x) < 0.3f) armed = true;
-            } else if (fabsf(x) > 0.15f) {
-                const float t = (fabsf(x) - 0.15f) / 0.85f * (x > 0 ? 1.0f : -1.0f);
-                vr_turn(t * g_vr_config.smooth_turn_speed * deg * dt);
+            if ((at_door && gesture) || hand >= 0) {
+                for (int h = 0; h < 2; h++) if (grip[h] >= 0.20f) consumed[h] = true;
+                s.l = s.r = 0;
             }
-            s.stick[1][0] = s.stick[1][1] = 0;
+            if (consumed[0]) s.l = 0;
+            if (consumed[1]) s.r = 0;
         }
     }
     // The game's motion sensors follow the aim poses (where each controller points); the grip poses (the controller
@@ -643,12 +664,12 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
     // In Auto mode, meaningful OpenXR use selects motion controls. Merely enabling VR never prevents using an SDL
     // gamepad in the headset; whichever source the player uses most recently wins.
     static bool motion_ready;
-    const bool ready = s.active && s.hand[0].tracked && s.hand[1].tracked;
+    const bool ready = s.active && !captured && s.hand[0].tracked && s.hand[1].tracked;
     float speed = 0.0f;
     for (int h = 0; h < 2; h++)
         if (s.hand[h].velocity_valid)
             for (int i = 0; i < 3; i++) speed += fabsf(s.hand[h].linear_velocity[i]) + .12f * fabsf(s.hand[h].angular_velocity[i]);
-    const bool used = s.buttons || s.zl > .2f || s.zr > .2f || s.l > .2f || s.r > .2f ||
+    const bool used = right_used || s.buttons || s.zl > .2f || s.zr > .2f || s.l > .2f || s.r > .2f ||
                       fabsf(s.stick[0][0]) > .25f || fabsf(s.stick[0][1]) > .25f ||
                       fabsf(s.stick[1][0]) > .25f || fabsf(s.stick[1][1]) > .25f || speed > .35f;
     if (ready && (!motion_ready || used)) {

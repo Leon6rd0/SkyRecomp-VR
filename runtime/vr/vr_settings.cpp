@@ -74,6 +74,10 @@ void validate(VRConfig &config) {
     if (config.view_mode != 0 && config.view_mode != 1) config.view_mode = kDefaults.view_mode;
     if (config.move_direction < 0 || config.move_direction > 2) config.move_direction = kDefaults.move_direction;
     if (config.turn_mode < 0 || config.turn_mode > 2) config.turn_mode = kDefaults.turn_mode;
+    if (!std::isfinite(config.door_reach_cm)) config.door_reach_cm = kDefaults.door_reach_cm;
+    if (!std::isfinite(config.door_turn_degrees)) config.door_turn_degrees = kDefaults.door_turn_degrees;
+    config.door_reach_cm = std::clamp(config.door_reach_cm, 20.0f, 60.0f);
+    config.door_turn_degrees = std::clamp(config.door_turn_degrees, 30.0f, 90.0f);
     if (config.door_mode < 0 || config.door_mode > 2) config.door_mode = kDefaults.door_mode;
     if (!std::isfinite(config.snap_turn_angle)) config.snap_turn_angle = kDefaults.snap_turn_angle;
     if (!std::isfinite(config.smooth_turn_speed)) config.smooth_turn_speed = kDefaults.smooth_turn_speed;
@@ -125,6 +129,8 @@ std::vector<std::string> vr_lines() {
             "move_direction = " + std::to_string(g_vr_config.move_direction),
             "turn_mode = " + std::to_string(g_vr_config.turn_mode),
             "door_mode = " + std::to_string(g_vr_config.door_mode),
+            "door_reach_cm = " + std::to_string(g_vr_config.door_reach_cm),
+            "door_turn_degrees = " + std::to_string(g_vr_config.door_turn_degrees),
             std::string("sword_hitbox = ") + (g_vr_config.sword_hitbox ? "true" : "false"),
             std::string("sword_swing_hits = ") + (g_vr_config.sword_swing_hits ? "true" : "false"),
             std::string("sword_free_swings = ") + (g_vr_config.sword_free_swings ? "true" : "false"),
@@ -181,6 +187,8 @@ extern "C" void LoadVRConfig(const char *filepath) {
         else if (key == "third_person_vignette") parse_float(value, g_vr_config.third_person_vignette);
         else if (key == "move_direction") parse_int(value, g_vr_config.move_direction);
         else if (key == "turn_mode") parse_int(value, g_vr_config.turn_mode);
+        else if (key == "door_reach_cm") parse_float(value, g_vr_config.door_reach_cm);
+        else if (key == "door_turn_degrees") parse_float(value, g_vr_config.door_turn_degrees);
         else if (key == "door_mode") parse_int(value, g_vr_config.door_mode);
         else if (key == "sword_hitbox") parse_bool(value, g_vr_config.sword_hitbox);
         else if (key == "sword_swing_hits") parse_bool(value, g_vr_config.sword_swing_hits);

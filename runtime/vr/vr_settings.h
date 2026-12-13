@@ -94,6 +94,16 @@ typedef struct VRConfig {
         = 120.0f
 #endif
         ;                                // degrees per second at full tilt (30..360)
+    float door_reach_cm
+#ifdef __cplusplus
+        = 40.0f
+#endif
+        ;
+    float door_turn_degrees
+#ifdef __cplusplus
+        = 60.0f
+#endif
+        ;
     int door_mode
 #ifdef __cplusplus
         = 0

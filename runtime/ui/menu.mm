@@ -916,8 +916,14 @@ static void tab_vr_options(void) {
                           "controller points - so you can look around while walking straight.");
     static const char *door_modes[] = {"Button & Gesture", "Gesture only", "Button only"};
     changed |= opt_choice("Door Opening", &g_vr_config.door_mode, door_modes, 3, 0,
-                          "At a door: grab the handle with a grip, turn your wrist a quarter turn and pull it towards "
-                          "you to open it. Gesture only ignores the A button at doors; Button only turns the gesture off.");
+                          "Reach for a door handle with either hand. Squeeze the grip, twist until you feel a click, "
+                          "then swing the door. Button mode opens doors with A.");
+    if (g_vr_config.door_mode != 2) {
+        changed |= opt_slider("Handle Reach", &g_vr_config.door_reach_cm, 20, 60, 5, 40, "%g cm",
+                              "How close your hand must be to grab the handle. Increase for seated play.");
+        changed |= opt_slider("Handle Twist", &g_vr_config.door_turn_degrees, 30, 90, 5, 60, "%g deg",
+                              "How far to turn your wrist before the door moves. Reduce for a smaller gesture.");
+    }
     changed |= opt_toggle("Sword Hits Follow Your Hand", &g_vr_config.sword_hitbox, true,
                           "1st person: while the sword is drawn, what it hits is where the blade in your right hand is, "
                           "not where the game swings it.");
