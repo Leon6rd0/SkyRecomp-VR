@@ -46,6 +46,13 @@ void vk_memory_report(void) {
         (unsigned long long)(budgets[i].usage >> 20), (unsigned long long)(budgets[i].budget >> 20));
 }
 
+#ifdef __ANDROID__
+extern VkResult vr_quest_instance(const VkInstanceCreateInfo *, VkInstance *);
+extern VkResult vr_quest_device(VkInstance, VkPhysicalDevice, const VkDeviceCreateInfo *, VkDevice *);
+#else
+#define vr_quest_instance(ci, out) vkCreateInstance((ci), NULL, (out))
+#define vr_quest_device(inst, gpu, ci, out) vkCreateDevice((gpu), (ci), NULL, (out))
+#endif
 // ================================================================== instance / device
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
                                                const VkDebugUtilsMessengerCallbackDataEXT *d, void *user) {
@@ -78,17 +85,17 @@ static void create_instance(void) {
     VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext,
                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
-    VkResult r = vkCreateInstance(&ci, NULL, &g_vk.inst);
+    VkResult r = vr_quest_instance(&ci, &g_vk.inst);
     if (r != VK_SUCCESS && validate) {
         LOG("[vk] validation layer unavailable (%d); continuing without\n", r);
         ci.enabledLayerCount = 0;
         if (!markers) ci.enabledExtensionCount--;  // (debug utils stay for the profiler markers)
         validate = false;
-        r = vkCreateInstance(&ci, NULL, &g_vk.inst);
+        r = vr_quest_instance(&ci, &g_vk.inst);
     }
     if (r != VK_SUCCESS && markers && !validate) {  // (no debug utils: no labels)
         ci.enabledExtensionCount--;
-        r = vkCreateInstance(&ci, NULL, &g_vk.inst);
+        r = vr_quest_instance(&ci, &g_vk.inst);
     } else if (r == VK_SUCCESS && (markers || validate)) {
         g_vk.label_begin = (PFN_vkCmdBeginDebugUtilsLabelEXT)vkGetInstanceProcAddr(g_vk.inst, "vkCmdBeginDebugUtilsLabelEXT");
         g_vk.label_end = (PFN_vkCmdEndDebugUtilsLabelEXT)vkGetInstanceProcAddr(g_vk.inst, "vkCmdEndDebugUtilsLabelEXT");
@@ -341,7 +348,7 @@ static void create_device(void) {
                                   .queueCount = 1, .pQueuePriorities = &prio};
     VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f, .queueCreateInfoCount = 1,
                              .pQueueCreateInfos = &qi, .enabledExtensionCount = n_ext, .ppEnabledExtensionNames = ext};
-    VK_CHECK(vkCreateDevice(g_vk.phys, &di, NULL, &g_vk.dev));
+    VK_CHECK(vr_quest_device(g_vk.inst, g_vk.phys, &di, &g_vk.dev));
     vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
     VmaAllocatorCreateInfo ai = {.physicalDevice = g_vk.phys, .device = g_vk.dev, .instance = g_vk.inst,
@@ -568,6 +575,14 @@ static Frame cur_frame;
 // window). The mirror then skips this refresh; the headset frame goes on at its own rate.
 static bool frame_begin(const float clear[4], bool nowait) {
     cur_frame.ok = false;
+#ifdef __ANDROID__
+    // Once the headset takes over, only submit to its swapchains. Android
+    // discards the window surface on standby, even if the SDL window lives on.
+    if (vr_available()) {
+        if (!nowait && !vr_running()) SDL_Delay(80);
+        return false;
+    }
+#endif
     int w, h;
     SDL_GetWindowSizeInPixels(window, &w, &h);
     if (!w || !h) return false;  // minimised
@@ -671,6 +686,14 @@ void vk_frame_end(const char *shot_path) {
 }
 
 void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h) {
+#ifdef __ANDROID__
+    // SDL interprets relative paths as packaged assets on Android.
+    char abs_path[4096], cwd[3072];
+    if (path[0] != '/' && getcwd(cwd, sizeof cwd)) {
+        int len = snprintf(abs_path, sizeof abs_path, "%s/%s", cwd, path);
+        if (len > 0 && len < (int)sizeof abs_path) path = abs_path;
+    }
+#endif
     SDL_Surface *s = SDL_CreateSurfaceFrom((int)w, (int)h, SDL_PIXELFORMAT_ABGR8888, (void *)rgba, (int)w * 4);
     if (!s || !SDL_SavePNG(s, path)) LOG("[vk] saving %s failed: %s\n", path, SDL_GetError());
     else LOG("[vk] saved %s (%ux%u)\n", path, w, h);
@@ -822,6 +845,8 @@ static TexBackend *g_vr_panel_img;  // (this frame: the panel's image - the HUD 
 void backend_present(NvnTexture *t) {
     pt_last = SDL_GetTicksNS();
     vr_poll();
+    // A closed menu with no desktop mirror has no menu_render call to pick up a toggle.
+    if (vr_running()) menu_apply_vr_requests();
     pt_mark(PT_POLL);
     static uint64_t pres_count;
     if (++pres_count % 60 == 1) LOG("[vk] present frame %llu\n", (unsigned long long)pres_count);
@@ -1482,7 +1507,19 @@ void ui_window_init(void) {
     create_instance();
     extern void vk_reshade_init(void);
     vk_reshade_init();
+#ifdef __ANDROID__
+    // The headset can enter standby while the game is loading. Let SDL
+    // receive the new window on resume before trying to create its surface.
+    const Uint64 surface_deadline = SDL_GetTicks() + 15000;
+    while (!SDL_Vulkan_CreateSurface(window, g_vk.inst, NULL, &g_vk.surface)) {
+        if (SDL_GetTicks() >= surface_deadline)
+            FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+        SDL_Delay(100);
+        SDL_PumpEvents();
+    }
+#else
     if (!SDL_Vulkan_CreateSurface(window, g_vk.inst, NULL, &g_vk.surface)) FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+#endif
     pick_device();
     create_device();
     LOG("[vk] device ready\n");

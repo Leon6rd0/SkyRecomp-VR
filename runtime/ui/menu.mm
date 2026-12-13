@@ -187,6 +187,10 @@ static bool capturing() { return g_open.load() || g_kbd.load() == 1; }
 extern "C" bool menu_input_captured(void) { return capturing(); }
 // (VR: the settings menu or the name entry dialog - drawn on the HUD panel, used with the right controller)
 extern "C" bool menu_on_vr_panel(void) { return capturing(); }
+void menu_apply_vr_requests(void) {
+    if (g_vr_close.exchange(false) && g_open.load()) set_open(false);  // (VR controllers: B)
+    if (g_vr_toggle.exchange(false) && g_kbd.load() != 1) set_open(!g_open.load());  // (VR: left stick click, held)
+}
 extern "C" bool inventory_overlay_wanted(void), tracker_overlay_wanted(void), chaos_overlay_wanted(void);
 // (VR: with the menu closed, the overlays - FPS counter, tracker, inventory, chaos, free camera - drawn on the panel
 // too, passively: no pointer, no input taken; it follows the view as the HUD does)
@@ -1368,8 +1372,7 @@ void menu_render(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> targ
 void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
     const double tw = target_w, th = target_h;
 #endif
-    if (g_vr_close.exchange(false) && g_open.load()) set_open(false);  // (VR controllers: B)
-    if (g_vr_toggle.exchange(false) && g_kbd.load() != 1) set_open(!g_open.load());  // (VR: left stick click, held)
+    menu_apply_vr_requests();
     bool open = g_open.load();
     bool inv = !open && inventory_overlay_wanted();
     bool trk = !open && tracker_overlay_wanted();

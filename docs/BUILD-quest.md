@@ -53,13 +53,16 @@ The `personal` APK carries the game runtime itself: `android/engine` builds
 OpenXR code of the PC VR build) and `libskygame.so` is linked against it. The
 `publicRuntime` flavor is still the smoke test. State of the personal build:
 
-- It compiles, links and packages; it has **not been run on a headset yet**.
+- This branch has reached the opening movie and the following scene on
+  Quest 3 using the system Adreno driver and an optional FFmpeg build.
+  Full-game stability, sustained frame rates and physical controller input
+  still need testing.
 - It needs Vulkan 1.3 and Android 14 (`minSdk 34`): Quest 3 / 3S.
 - The game's fixed address range (`0x7000000000`-`0x7320000000`) must be free
   in the app process; if it is not, logcat (`adb logcat -s SkyRecomp`) lists
   what is in the way.
-- The two pre-rendered movies (prologue, ending) are not decoded: FFmpeg is not
-  part of the Android build (`runtime/platform/android_stubs.c`).
+- To enable the video decoder, configure FFmpeg as described below. Leaving
+  it out can cause a crash when a movie starts.
 - The first native build downloads SDL3, shaderc and VMA sources.
 
 Windows players download and run the single `Skyrecomp-VR APK Builder.exe`.
@@ -94,14 +97,49 @@ with the GUI; **Open output folder** goes there). It contains generated code
 derived from that player's game executable, so it is a personal artifact and
 must not be uploaded or shared.
 
-## Engine work still required
+## Quest 3 compatibility build
 
-1. Run the personal build on a headset and fix what the first boots show
-   (address-space reservation, Adreno Vulkan features and texture formats,
-   the Activity's pause / resume lifecycle).
-2. Present only through OpenXR: the Android window surface is still created
-   as on desktop, with the mirror off by default.
-3. Package ARM64 FFmpeg or replace the movie HLE with Android MediaCodec.
-4. Measure memory use and frame pacing on Quest hardware.
+For a personal source build, set `SKYRECOMP_FFMPEG_DIR` to an absolute
+path **outside the checkout** before running Gradle. CMake also accepts
+`-DSKYRECOMP_FFMPEG_DIR=<prefix>`. This directory needs headers under
+`include/` and static Android arm64 archives for avformat, avcodec,
+swscale and avutil under `lib/`. A clean build without the variable uses
+the existing movie stub. The public smoke test remains independent of FFmpeg.
+
+The tested configuration uses FFmpeg 7.1.1 with an Android API 34 compiler,
+position-independent code, the Matroska demuxer and VP9 and Vorbis decoders.
+For example, from a separate FFmpeg source directory on x86-64 Linux,
+with `ANDROID_NDK_HOME` pointing at the NDK and the prefix set as above,
+
+```sh
+: "${ANDROID_NDK_HOME:?}" "${SKYRECOMP_FFMPEG_DIR:?}"
+toolchain="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+./configure --prefix="$SKYRECOMP_FFMPEG_DIR" --target-os=android --arch=aarch64 \
+    --cc="$toolchain/aarch64-linux-android34-clang" --ar="$toolchain/llvm-ar" \
+    --nm="$toolchain/llvm-nm" --ranlib="$toolchain/llvm-ranlib" --strip="$toolchain/llvm-strip" \
+    --enable-cross-compile --enable-static --enable-pic --disable-shared --disable-autodetect \
+    --disable-programs --disable-doc --disable-debug --disable-network --disable-everything \
+    --disable-avdevice --disable-avfilter --disable-postproc --disable-swresample \
+    --enable-avformat --enable-avcodec --enable-avutil --enable-swscale --enable-pthreads \
+    --enable-demuxer=matroska --enable-decoder=vp9,vorbis --enable-parser=vp9,vorbis --enable-protocol=file
+make -j4
+make install
+```
+
+Use a matching, privately prepared `exefs/` directory and `romfs.bin` in the
+app's `files/extracted/` directory. The existing installer copies a loose
+`romfs/` folder. Check that `romfs.bin` is also present because the runtime
+opens that image for storage. Keep both the data and personal APK local.
+
+### On-device checks
+
+1. Launch while wearing the headset. Confirm OpenXR reports a stereo
+   swapchain and a focused session. Check both eyes and controller tracking.
+2. Check audio and video through the end of the opening movie. Test
+   standby and resume separately. Audio is expected to pause in standby.
+3. With desktop mirroring off, hold the left stick button to open settings
+   and use Back to close them. Check the keyboard during name entry.
+4. Check frame pacing in gameplay. Movie frame rates do not predict the
+   cost of rendering a 3D scene. Test saves, maps, inventory and the ending.
 
 No game files or generated Nintendo code belong in a distributable APK.

@@ -3,9 +3,16 @@
 # Proprietary game files and keys (NEVER commit to GitHub)
 *.keys
 *.nsp
+*.nsz
+*.xcz
 *.xci
 *.nca
 *.tik
+*.ncz
+*.jks
+*.keystore
+*.apk
+*.apk.idsig
 Rom Game/*.nsp
 Rom Game/*.xci
 Rom Game/*.keys

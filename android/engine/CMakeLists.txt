@@ -71,8 +71,14 @@ file(GLOB RT_C CONFIGURE_DEPENDS
     "${RT}/nvn/vulkan/*.c")
 file(GLOB RT_CXX CONFIGURE_DEPENDS "${RT}/*.cpp" "${RT}/vr/*.cpp" "${RT}/nvn/vulkan/*.cpp")
 file(GLOB RT_UI CONFIGURE_DEPENDS "${RT}/ui/*.mm")
-# No FFmpeg on the headset yet: movies and the start screen (its title video) are replaced (android_stubs.c).
-list(REMOVE_ITEM RT_C "${RT}/hle/movie.c")
+# Android can use a private static FFmpeg build with the WebM demuxer and VP9/Vorbis decoders.
+set(SKYRECOMP_FFMPEG_DIR "" CACHE PATH "Android FFmpeg prefix")
+if(SKYRECOMP_FFMPEG_DIR)
+    set_property(SOURCE "${RT}/hle/movie.c" APPEND PROPERTY INCLUDE_DIRECTORIES "${SKYRECOMP_FFMPEG_DIR}/include")
+    set_property(SOURCE "${RT}/platform/android_stubs.c" APPEND PROPERTY COMPILE_DEFINITIONS SKYRECOMP_HAS_MOVIES)
+else()
+    list(REMOVE_ITEM RT_C "${RT}/hle/movie.c")
+endif()
 list(REMOVE_ITEM RT_UI "${RT}/ui/launcher.mm")
 set_source_files_properties(${RT_UI} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xc++")
 
@@ -97,3 +103,9 @@ target_link_libraries(main PRIVATE
     SDL3::SDL3 OpenXR::openxr_loader shaderc c++_static c++abi android log vulkan m dl)
 # The game code library resolves its runtime calls against this one: keep every symbol exported.
 target_link_options(main PRIVATE "-Wl,--export-dynamic" "-Wl,-z,nostart-stop-gc" "-Wl,--error-limit=0")
+
+if(SKYRECOMP_FFMPEG_DIR)
+    target_link_options(main PRIVATE "-Wl,--exclude-libs,libavutil.a:libavcodec.a:libavformat.a:libswscale.a")
+    target_link_libraries(main PRIVATE
+        "${SKYRECOMP_FFMPEG_DIR}/lib/libavformat.a" "${SKYRECOMP_FFMPEG_DIR}/lib/libavcodec.a" "${SKYRECOMP_FFMPEG_DIR}/lib/libswscale.a" "${SKYRECOMP_FFMPEG_DIR}/lib/libavutil.a")
+endif()

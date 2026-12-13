@@ -40,7 +40,7 @@ android {
             // The game runtime (android/engine) next to the player's own libskygame.so.
             externalNativeBuild {
                 cmake {
-                    arguments '-DSKYRECOMP_ENGINE=ON'
+                    arguments '-DSKYRECOMP_ENGINE=ON', "-DSKYRECOMP_FFMPEG_DIR=${System.getenv('SKYRECOMP_FFMPEG_DIR') ?: ''}"
                     targets 'main'
                 }
             }

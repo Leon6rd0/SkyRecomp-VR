@@ -1,4 +1,4 @@
-// What the Quest build leaves out for now (android/engine/CMakeLists.txt): the desktop start screen and FFmpeg movies.
+// What the Quest build leaves out for now (android/engine/CMakeLists.txt): the desktop launcher and, optionally, movies.
 #include <stdbool.h>
 #include <stdio.h>
 
@@ -7,7 +7,9 @@ void launcher_run(const char *root) { (void)root; }
 void launcher_play_seed(const char *seed) { (void)seed; }
 
 // ---- runtime/hle/movie.c
+#ifndef SKYRECOMP_HAS_MOVIES
 bool movie_playing(void) { return false; }
+#endif
 
 // ---- runtime/dispatch.c's SKYRECOMP_TRACE_STACK debug trace captures the host stack with this Windows call.
 #include <unwind.h>

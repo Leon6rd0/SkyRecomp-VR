@@ -862,6 +862,14 @@ static void *renderer_tick(void *arg) {
         memset(out, 0, sizeof out);
         for (int queued = 0; queued + frame_bytes < target; queued += frame_bytes)
             SDL_PutAudioStreamData(r->stream, out, frame_bytes);
+#ifdef __ANDROID__
+        // AAudio can request several blocks as soon as playback starts.
+        if (!SDL_ResumeAudioStreamDevice(r->stream)) {
+            LOG("[audren] cannot start playback: %s\n", SDL_GetError());
+            SDL_DestroyAudioStream(r->stream);
+            r->stream = NULL;
+        }
+#endif
     }
     while (!r->quit) {
         if (r->stream) {
@@ -1218,10 +1226,24 @@ static void renderer_open_output(Renderer *r) {
     if (getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0")) return;
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { LOG("[audren] SDL audio init failed: %s\n", SDL_GetError()); return; }
     SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, (int)r->sample_rate};
-    r->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+#ifdef __ANDROID__
+    // The game mixes at 32 kHz. Open the Android output at 48 kHz, the
+    // movie rate, and keep the actual guest format on the input side.
+    SDL_AudioSpec device = spec;
+    device.freq = 48000;
+    r->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device, NULL, NULL);
+    if (r->stream && !SDL_SetAudioStreamFormat(r->stream, &spec, NULL)) {
+        SDL_DestroyAudioStream(r->stream);
+        r->stream = NULL;
+    }
+#endif
+    if (!r->stream)
+        r->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
     if (!r->stream) { LOG("[audren] SDL audio open failed: %s\n", SDL_GetError()); return; }
     if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(r->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
+#ifndef __ANDROID__
     SDL_ResumeAudioStreamDevice(r->stream);
+#endif
 }
 
 static void audio_renderer(Service *s, IpcReq *req, IpcResp *resp) {
@@ -1409,12 +1431,20 @@ static void *audout_thread(void *arg) {
     AudioOut *a = arg;
     uint32_t ch = a->channels ? a->channels : 2;
     int target = 0;
+#ifdef __ANDROID__
+    bool started = false;
+#endif
     if (a->stream) {
-        SDL_AudioSpec dev;
+        SDL_AudioSpec dev = {0};
         int dev_frames = 0;
         if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(a->stream), &dev, &dev_frames) || dev_frames <= 0)
             dev_frames = 1024;
-        target = 2 * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
+        // SDL reports queued bytes in the source format, including when
+        // the device is running at a different sample rate.
+        const uint32_t rate = a->rate ? a->rate : 48000;
+        const uint32_t freq = dev.freq > 0 ? (uint32_t)dev.freq : rate;
+        uint64_t frames = (2ull * dev_frames * rate + freq - 1) / freq;
+        target = (int)(frames * 2 * ch);
     }
     while (!a->quit) {
         pthread_mutex_lock(&a->lock);
@@ -1426,7 +1456,19 @@ static void *audout_thread(void *arg) {
         if (a->stream) {
             apply_gain(a->stream);
             if (data) SDL_PutAudioStreamData(a->stream, (const void *)(uintptr_t)data, (int)size);
-            while (SDL_GetAudioStreamQueued(a->stream) > target && !a->quit) SDL_DelayPrecise(1000000);
+#ifdef __ANDROID__
+            // Opening the movie output can precede its first PCM packet by
+            // a second. Keep this stream paused until data is available.
+            if (data && !started) {
+                started = SDL_ResumeAudioStreamDevice(a->stream);
+                if (!started) {
+                    LOG("[audout] cannot start playback: %s\n", SDL_GetError());
+                    SDL_DestroyAudioStream(a->stream);
+                    a->stream = NULL;
+                }
+            }
+#endif
+            while (a->stream && !a->quit && SDL_GetAudioStreamQueued(a->stream) > target) SDL_DelayPrecise(1000000);
         } else {
             uint64_t ns = frames * 1000000000ull / (a->rate ? a->rate : 48000);
             SDL_DelayPrecise(ns);
@@ -1532,7 +1574,9 @@ SERVICE("audout:u", audout_u) {
             a->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
             if (a->stream) {
                 if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(a->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
+#ifndef __ANDROID__
                 SDL_ResumeAudioStreamDevice(a->stream);
+#endif
             }
         }
         pthread_create(&a->thread, NULL, audout_thread, a);

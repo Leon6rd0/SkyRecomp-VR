@@ -336,7 +336,10 @@ static bool create_instance(void) {
     PFN_xrInitializeLoaderKHR init_loader = NULL;
     XrLoaderInitInfoAndroidKHR li = {.type = XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR, .applicationVM = vm,
                                      .applicationContext = activity};
-    if (!load_global("xrInitializeLoaderKHR", (PFN_xrVoidFunction *)&init_loader) ||
+    // Android's OpenXR loader exposes this extension through its global dispatch function.
+    if (!xr_ok(p_xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR",
+                                       (PFN_xrVoidFunction *)&init_loader),
+               "xrGetInstanceProcAddr(xrInitializeLoaderKHR)") || !init_loader ||
         !xr_ok(init_loader((const XrLoaderInitInfoBaseHeaderKHR *)&li), "xrInitializeLoaderKHR"))
         return false;
 #endif
@@ -461,13 +464,55 @@ static bool create_staging(void) {
     return type != UINT32_MAX && vkAllocateMemory(vk_device, &ai, NULL, &staging_memory) == VK_SUCCESS &&
            vkBindImageMemory(vk_device, staging, staging_memory, 0) == VK_SUCCESS;
 }
+#ifdef __ANDROID__
+// Quest enforces XR_KHR_vulkan_enable2 ownership of the instance and device.
+// The same OpenXR instance must survive until the renderer creates its session.
+VkResult vr_quest_instance(const VkInstanceCreateInfo *ci, VkInstance *out) {
+    if (!vr_requested()) return vkCreateInstance(ci, NULL, out);
+    if (!xr_instance && !create_instance()) return VK_ERROR_INITIALIZATION_FAILED;
+    XrGraphicsRequirementsVulkanKHR req = {.type = XR_TYPE_GRAPHICS_REQUIREMENTS_VULKAN_KHR};
+    if (!xr_ok(p_xrGetVulkanGraphicsRequirements2KHR(xr_instance, xr_system, &req),
+               "xrGetVulkanGraphicsRequirements2KHR")) return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_xrCreateVulkanInstanceKHR fn = NULL;
+    if (!xr_ok(p_xrGetInstanceProcAddr(xr_instance, "xrCreateVulkanInstanceKHR",
+                                       (PFN_xrVoidFunction *)&fn), "resolve xrCreateVulkanInstanceKHR") || !fn)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    XrVulkanInstanceCreateInfoKHR info = {.type = XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR, .systemId = xr_system,
+        .pfnGetInstanceProcAddr = vkGetInstanceProcAddr, .vulkanCreateInfo = ci};
+    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+    if (!xr_ok(fn(xr_instance, &info, out, &result), "xrCreateVulkanInstanceKHR")) return VK_ERROR_INITIALIZATION_FAILED;
+    return result;
+}
+VkResult vr_quest_device(VkInstance instance, VkPhysicalDevice physical, const VkDeviceCreateInfo *ci, VkDevice *out) {
+    if (!xr_instance) return vkCreateDevice(physical, ci, NULL, out);
+    XrVulkanGraphicsDeviceGetInfoKHR gi = {.type = XR_TYPE_VULKAN_GRAPHICS_DEVICE_GET_INFO_KHR,
+        .systemId = xr_system, .vulkanInstance = instance};
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    if (!xr_ok(p_xrGetVulkanGraphicsDevice2KHR(xr_instance, &gi, &gpu), "xrGetVulkanGraphicsDevice2KHR")
+        || gpu != physical) return VK_ERROR_INITIALIZATION_FAILED;
+    PFN_xrCreateVulkanDeviceKHR fn = NULL;
+    if (!xr_ok(p_xrGetInstanceProcAddr(xr_instance, "xrCreateVulkanDeviceKHR",
+                                       (PFN_xrVoidFunction *)&fn), "resolve xrCreateVulkanDeviceKHR") || !fn)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    XrVulkanDeviceCreateInfoKHR info = {.type = XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR, .systemId = xr_system,
+        .pfnGetInstanceProcAddr = vkGetInstanceProcAddr, .vulkanPhysicalDevice = physical, .vulkanCreateInfo = ci};
+    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+    if (!xr_ok(fn(xr_instance, &info, out, &result), "xrCreateVulkanDeviceKHR")) return VK_ERROR_INITIALIZATION_FAILED;
+    return result;
+}
+#endif
 // ================================================================== init / shutdown
 bool vr_vulkan_init(void *instance_, void *physical_device_, void *device_, uint32_t queue_family, uint32_t queue_index) {
     if (!vr_requested()) return false;
     if (!instance_ || !physical_device_ || !device_) return false;
+#ifdef __ANDROID__
+    set_status("Starting OpenXR on Quest");
+    if (!xr_instance) {
+#else
     if (loader || xr_instance) vr_shutdown();
     set_status("Starting OpenXR");
     if (!create_instance()) {
+#endif
         vr_shutdown();
         return false;
     }
@@ -519,7 +564,7 @@ bool vr_vulkan_init(void *instance_, void *physical_device_, void *device_, uint
     }
     available = true;
     hidden_mesh_load();
-    set_status("SteamVR connected; waiting for the headset");
+    set_status("OpenXR connected; waiting for the headset");
     return true;
 }
 
@@ -575,7 +620,7 @@ void vr_poll(void) {
                     reference_valid = false;
                     extern void input_controller_style_changed(void);
                     input_controller_style_changed();  // (the game opens the Joy-Con pair's motion sensors)
-                    set_status("SteamVR stereo rendering active");
+                    set_status("OpenXR stereo rendering active");
                 }
             } else if (state == XR_SESSION_STATE_FOCUSED) {
                 atomic_store(&focus_requested, true);
@@ -585,10 +630,10 @@ void vr_poll(void) {
                 running = false;
                 extern void input_controller_style_changed(void);
                 input_controller_style_changed();
-                set_status("SteamVR session stopped");
+                set_status("OpenXR session stopped");
             } else if (state == XR_SESSION_STATE_EXITING || state == XR_SESSION_STATE_LOSS_PENDING) {
                 running = available = false;
-                set_status("SteamVR session ended");
+                set_status("OpenXR session ended");
             }
         } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
             vr_recenter();  // (SteamVR recentred)
