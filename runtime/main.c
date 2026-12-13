@@ -2,6 +2,7 @@
 #include <SDL3/SDL.h>
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>  // SDL's activity calls SDL_main (the main below, renamed)
+#include <unistd.h>
 #endif
 #include <stdbool.h>
 #include <stdlib.h>
@@ -45,6 +46,11 @@ static void rtld_init_main(Cpu *c) { module_init(c, &g_modules[0]); }
 // regions at random addresses in the same window; on a collision, re-exec for a fresh layout.
 __attribute__((constructor(101))) static void reserve_guest_space(void) {
     if (plat_reserve_guest(GUEST_LO, GUEST_HI)) return;
+#ifdef __ANDROID__
+    // An Activity cannot re-exec. plat_reserve_guest has already logged
+    // the failed range and overlapping mappings to Android's log.
+    _exit(1);
+#else
     const char *tries = getenv("LARECOMP_REEXEC");
     int n = tries ? atoi(tries) : 0;
     if (n >= 20) {
@@ -57,6 +63,7 @@ __attribute__((constructor(101))) static void reserve_guest_space(void) {
     plat_exec(NULL);
     perror("re-exec");
     exit(1);
+#endif
 }
 
 // ------------------------------------------------------------------ boot / in-place reboot
@@ -71,7 +78,26 @@ static _Atomic bool diagnostic_running;
 static pthread_t diagnostic_thread;
 static _Atomic uint64_t diagnostic_report_ns;
 
+#ifdef __ANDROID__
+static atomic_bool diagnostic_background;
+// SDL can deliver lifecycle events on another thread, including while
+// the event pump is suspended. Only update atomic watchdog state here.
+bool SDLCALL diagnostics_app_event(void *data, SDL_Event *event) {
+    (void)data;
+    if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND || event->type == SDL_EVENT_DID_ENTER_BACKGROUND)
+        diagnostic_background = true;
+    else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+        diagnostic_progress_ns = plat_now_ns();
+        diagnostic_background = false;
+    }
+    return true;
+}
+#endif
+
 static bool diagnostic_stalled(uint64_t now) {
+#ifdef __ANDROID__
+    if (diagnostic_background) return false;
+#endif
     uint64_t last = diagnostic_progress_ns;
     if (!last || now < last || now - last < 15000000000ull) return false;
     if (diagnostic_report_ns >= last && now - diagnostic_report_ns < 30000000000ull) return false;

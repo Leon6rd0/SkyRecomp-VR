@@ -68,7 +68,9 @@ static void create_instance(void) {
     const char *const *sdl_ext = SDL_Vulkan_GetInstanceExtensions(&n_sdl);
     const char *ext[16];
     uint32_t n_ext = 0;
-    for (Uint32 i = 0; i < n_sdl && n_ext < 14; i++) ext[n_ext++] = sdl_ext[i];
+    // Reserve the three bridge extensions and optional debug utils below.
+    if (n_sdl > sizeof ext / sizeof ext[0] - 4) FATAL("too many SDL Vulkan extensions\n");
+    for (Uint32 i = 0; i < n_sdl; i++) ext[n_ext++] = sdl_ext[i];
     {
         // SteamVR's OpenXR Vulkan bridge obtains the HMD GPU through these KHR entry points even though the
         // underlying queries are core in modern Vulkan. Keep them available for enabling VR after Play.
@@ -149,8 +151,8 @@ static void pick_device(void) {
     vkGetPhysicalDeviceQueueFamilyProperties(g_vk.phys, &nq, qp);
     g_vk.qfam = UINT32_MAX;
     for (uint32_t i = 0; i < nq; i++) {
-        VkBool32 present = VK_FALSE;
-        vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.phys, i, g_vk.surface, &present);
+        VkBool32 present = !g_vk.surface;  // OpenXR owns presentation on Quest.
+        if (g_vk.surface) VK_CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(g_vk.phys, i, g_vk.surface, &present));
         if ((qp[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && present) { g_vk.qfam = i; break; }
     }
     free(qp);
@@ -211,7 +213,7 @@ static void create_device(void) {
     vkEnumerateDeviceExtensionProperties(g_vk.phys, NULL, &ne, ep);
     const char *ext[16];
     uint32_t n_ext = 0;
-    ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    if (g_vk.surface) ext[n_ext++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     g_vk.custom_border = has_ext(ep, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     if (g_vk.custom_border) ext[n_ext++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
     g_vk.divisor = has_ext(ep, ne, VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
@@ -296,8 +298,17 @@ static void create_device(void) {
     g_vk.divisor = g_vk.divisor && hdiv.vertexAttributeInstanceRateDivisor;
     g_vk.custom_border = g_vk.custom_border && hcbc.customBorderColors && hcbc.customBorderColorWithoutFormat;
     g_vk.mirror_clamp = h12.samplerMirrorClampToEdge;  // (else mirrored repeat: textures.c)
+#ifdef __ANDROID__
+    VkPhysicalDeviceDriverProperties driver = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 device = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &driver};
+    vkGetPhysicalDeviceProperties2(g_vk.phys, &device);
+    LOG("[vk] driver %s version %#x; dynamic rendering %u, sync2 %u, timeline %u, multiview %u, ASTC LDR %u, BC %u\n",
+        driver.driverName, device.properties.driverVersion, h13.dynamicRendering, h13.synchronization2,
+        h12.timelineSemaphore, h11.multiview, have.features.textureCompressionASTC_LDR, have.features.textureCompressionBC);
+#endif
     if (!h13.dynamicRendering || !h13.synchronization2 || !h12.timelineSemaphore)
-        LOG("[vk] warning: no dynamicRendering / synchronization2 / timelineSemaphore (Vulkan 1.3): this GPU can't run it\n");
+        FATAL("Vulkan requires dynamicRendering (%u), synchronization2 (%u), timelineSemaphore (%u)\n",
+              h13.dynamicRendering, h13.synchronization2, h12.timelineSemaphore);
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT div = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT,
         .vertexAttributeInstanceRateDivisor = VK_TRUE, .vertexAttributeInstanceRateZeroDivisor = VK_FALSE};
@@ -330,6 +341,7 @@ static void create_device(void) {
     b->fillModeNonSolid = h->fillModeNonSolid;
     b->samplerAnisotropy = h->samplerAnisotropy;
     b->textureCompressionBC = h->textureCompressionBC;
+    g_vk.astc_ldr = b->textureCompressionASTC_LDR = h->textureCompressionASTC_LDR;
     b->shaderInt64 = h->shaderInt64;
     b->depthBiasClamp = h->depthBiasClamp;
     b->depthClamp = h->depthClamp;
@@ -576,10 +588,10 @@ static Frame cur_frame;
 static bool frame_begin(const float clear[4], bool nowait) {
     cur_frame.ok = false;
 #ifdef __ANDROID__
-    // Once the headset takes over, only submit to its swapchains. Android
-    // discards the window surface on standby, even if the SDL window lives on.
-    if (vr_available()) {
-        if (!nowait && !vr_running()) SDL_Delay(80);
+    // Keep submitting guest work and polling OpenXR even before READY and
+    // after STOPPING. Android can destroy its window surface on standby.
+    if (!g_vk.surface) {
+        if (!nowait) SDL_Delay(vr_available() ? 80 : 8);
         return false;
     }
 #endif
@@ -1211,7 +1223,7 @@ void backend_present(NvnTexture *t) {
     static const float black[4] = {0, 0, 0, 1};
     bool have = vk_frame_begin(black);
     uint64_t nd = SDL_GetTicksNS() - t0;
-    if (nd > 30000000) {
+    if (g_vk.surface && nd > 30000000) {
         static int warned;
         if (warned++ < 20) LOG("[vk] acquire blocked %llums\n", (unsigned long long)(nd / 1000000));
     }
@@ -1295,6 +1307,18 @@ present_complete:
         for (uint32_t i = 0; i < mp->memoryHeapCount; i++)
             if (mp->memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) used += b[i].usage, size += mp->memoryHeaps[i].size;
         perfmon_set_gpu_mem(used / 1048576.0f, size / 1048576.0f);
+#ifdef __ANDROID__
+        // Report actual VMA allocations separately from heap usage (which
+        // can include other processes on a shared-memory GPU).
+        static uint64_t high_water;
+        uint64_t allocated = 0;
+        for (uint32_t i = 0; i < mp->memoryHeapCount; i++) allocated += b[i].statistics.allocationBytes;
+        if (!high_water || allocated >= high_water + (64ull << 20)) {
+            high_water = allocated;
+            LOG("[vk] VMA allocations %llu MiB at frame %llu\n",
+                (unsigned long long)(allocated >> 20), (unsigned long long)total_frames);
+        }
+#endif
     }
     extern bool nvn_async_on(void);
     if (!nvn_async_on()) present_game_hooks(total_frames);  // (async replay: run by the game thread, nvn/async.c)
@@ -1486,6 +1510,10 @@ void ui_window_init(void) {
     settings_load();
     LOG("[vk] initializing SDL video and input\n");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) FATAL("SDL_Init: %s\n", SDL_GetError());
+#ifdef __ANDROID__
+    extern bool SDLCALL diagnostics_app_event(void *, SDL_Event *);
+    if (!SDL_AddEventWatch(diagnostics_app_event, NULL)) LOG("[diagnostics] SDL lifecycle watch: %s\n", SDL_GetError());
+#endif
     LOG("[vk] SDL ready\n");
     int win_w = 1280, win_h = 720;
     if (getenv("LARECOMP_WINDOW")) sscanf(getenv("LARECOMP_WINDOW"), "%dx%d", &win_w, &win_h);
@@ -1508,23 +1536,25 @@ void ui_window_init(void) {
     extern void vk_reshade_init(void);
     vk_reshade_init();
 #ifdef __ANDROID__
-    // The headset can enter standby while the game is loading. Let SDL
-    // receive the new window on resume before trying to create its surface.
-    const Uint64 surface_deadline = SDL_GetTicks() + 15000;
-    while (!SDL_Vulkan_CreateSurface(window, g_vk.inst, NULL, &g_vk.surface)) {
-        if (SDL_GetTicks() >= surface_deadline)
-            FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
-        SDL_Delay(100);
-        SDL_PumpEvents();
-    }
+    const bool xr_only = vr_requested();
 #else
-    if (!SDL_Vulkan_CreateSurface(window, g_vk.inst, NULL, &g_vk.surface)) FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+    const bool xr_only = false;
 #endif
+    // Keep SDL for input and lifecycle events. A second, display-sized
+    // swapchain here would be unused and invalidated during standby.
+    if (xr_only) {
+        g_vk.sc_format = VK_FORMAT_R8G8B8A8_UNORM;  // offscreen ImGui panel
+        g_vk.sc_extent = (VkExtent2D){win_w, win_h};
+    } else if (!SDL_Vulkan_CreateSurface(window, g_vk.inst, NULL, &g_vk.surface)) {
+        FATAL("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+    }
     pick_device();
     create_device();
     LOG("[vk] device ready\n");
-    create_swapchain();
-    LOG("[vk] swapchain ready\n");
+    if (g_vk.surface) {
+        create_swapchain();
+        LOG("[vk] swapchain ready\n");
+    }
     vk_exec_init();
     LOG("[vk] execution ready\n");
     vk_shaders_init();
@@ -1540,7 +1570,8 @@ SDL_Window *ui_window(void) { return window; }
 
 void backend_init(void) {
     while (!atomic_load(&ui_ready)) SDL_Delay(1);
-    LOG("[vk] %s, swapchain %ux%u\n", g_vk.props.deviceName, g_vk.sc_extent.width, g_vk.sc_extent.height);
+    if (g_vk.surface) LOG("[vk] %s, swapchain %ux%u\n", g_vk.props.deviceName, g_vk.sc_extent.width, g_vk.sc_extent.height);
+    else LOG("[vk] OpenXR presentation only, no window swapchain\n");
 }
 
 // ---- in-place reboot (runtime/main.c teardown; main thread, guest threads stopped)

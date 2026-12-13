@@ -223,6 +223,14 @@ static void menu_input(SkyVrControllers *s) {
     static uint32_t latch_buttons;
     static bool latch_trigger[2], latch_grip[2], latch_stick[2];
 
+    // Losing focus during a press is not a tap. Cancel the pending gesture
+    // before processing the neutral state and releasing the menu pointer.
+    if (!s->active) {
+        stick_was = stick_pending = b_was = down = false;
+        pulse_until = 0;
+        atomic_store(&g_pointer_held, false);
+    }
+
     // Left stick click: hold toggles the settings menu, a tap goes to the game on release.
     const bool stick = (s->buttons & SKY_JC_LSTICK) != 0;
     if (stick && !stick_was) stick_pending = true, stick_down_at = now;
@@ -364,19 +372,20 @@ static void locate_hand(XrSpace hand, XrSpace space, XrTime time, SkyVrHand *out
 
 void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
     SkyVrControllers s = {.reference = {0, 0, 0, 1}};
-    atomic_store(&g_last_space, (uint64_t)(uintptr_t)space);
     if (session && space && time > 0) {
         XrActiveActionSet active = {.actionSet = action_set};
         XrActionsSyncInfo sync = {.type = XR_TYPE_ACTIONS_SYNC_INFO, .countActiveActionSets = 1, .activeActionSets = &active};
-        s.active = XR_SUCCEEDED(p_xrSyncActions(session, &sync));
+        // XR_SESSION_NOT_FOCUSED is a positive status with inactive actions.
+        s.active = p_xrSyncActions(session, &sync) == XR_SUCCESS;
     }
+    atomic_store(&g_last_space, s.active ? (uint64_t)(uintptr_t)space : 0);
+    extern bool vr_game_paused(void);
+    const bool paused = s.active && vr_game_paused();
     if (s.active) {
         s.time_ns = time;
         if (reference) memcpy(s.reference, reference, sizeof s.reference);
         // (+ / − open the Gear menu and the map: not while a menu already pauses the game - pressed there, they
         // invoked the menu again; B closes it)
-        extern bool vr_game_paused(void);
-        const bool paused = vr_game_paused();
         for (int a = ACT_A; a <= ACT_RSTICK; a++)
             if (get_bool(a) && !(paused && (a == ACT_PLUS || a == ACT_MINUS))) s.buttons |= action_defs[a].button;
         if (get_bool(ACT_DPAD_PRESS)) {  // the pressed trackpad's direction as one d-pad button
@@ -414,8 +423,9 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
         vr_rig_set_aim(s.active && r->tracked, pose);
     }
     menu_input(&s);
-    if (s.active) {  // The right stick's up / down is the d-pad's (pushed past 0.6, let go below 0.4); not the game's.
-        static int held;  // (1 up, -1 down)
+    static int held;  // right stick d-pad direction (1 up, -1 down)
+    if (!s.active) held = 0;
+    else {  // pushed past 0.6, let go below 0.4
         const float x = s.stick[1][0], y = s.stick[1][1];
         if (!held && fabsf(y) > 0.6f && fabsf(y) > fabsf(x)) held = y > 0 ? 1 : -1;
         else if (held && held * y < 0.4f) held = 0;
@@ -430,7 +440,6 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
         if (mode < 0) { const char *e = getenv("SKYRECOMP_VR_STICK_FOLLOWS"); mode = e && !strcmp(e, "camera") ? 0 : 1; }
         extern bool player_eye(float eye[3]);
         extern float vr_rig_view_yaw(void);
-        const bool paused = *(const volatile uint32_t *)(uintptr_t)(MAIN_BASE + 0x1827370) != 0;
         if (mode && s.active && !paused && player_eye(NULL)) {
             // VR Options > Movement Direction: the head, or where the left / right controller points (the head
             // while that controller points too steeply up or down, or isn't tracked)

@@ -209,6 +209,7 @@ static bool g_skip_held;           // ex_fill: A / B held at the last look
 static double g_skip_pressed_at;    // when they were pressed (0 = not yet)
 
 static void ex_fill(Extractor *e) {
+    if (!e->fmt || !e->pkt) return;
     if (e->skippable && !e->eof) {
         // the game skips the opening with Plus (once a save exists); A and B do too (we press Plus for it)
         extern uint64_t input_buttons_now(void);
@@ -239,13 +240,27 @@ static void ex_fill(Extractor *e) {
     }
     while (!e->have_pkt && !e->eof) {
         if (av_read_frame(e->fmt, e->pkt) < 0) { e->eof = true; break; }
-        if (e->selected & (1ull << e->pkt->stream_index)) e->have_pkt = true;
+        if ((unsigned)e->pkt->stream_index < 64 && (e->selected & (1ull << e->pkt->stream_index)))
+            e->have_pkt = true;
         else av_packet_unref(e->pkt);
     }
 }
 
+// The RomFS descriptor is shared with the filesystem service. Only the
+// packet, demuxer and custom AVIO buffer belong to this extractor.
+static void ex_close(Extractor *e) {
+    if (!e) return;
+    av_packet_free(&e->pkt);
+    if (e->fmt) avformat_close_input(&e->fmt);
+    if (e->avio) { av_freep(&e->avio->buffer); avio_context_free(&e->avio); }
+    e->have_pkt = e->eof = e->skippable = false;
+    e->selected = 0;
+    e->ntracks = 0;
+}
+
 static void ex_open_path(Cpu *c, const char *path) {
     Extractor *e = self_state(c);
+    ex_close(e);
     // "rom:/region_common/movie/title.webm" -> extracted/romfs/region_common/movie/title.webm
     const char *rel = path && strstr(path, ":/") ? strstr(path, ":/") + 2 : path;
     while (rel && *rel == '/') rel++;
@@ -256,33 +271,44 @@ static void ex_open_path(Cpu *c, const char *path) {
         if (romfs_find_file(rel, &e->rom_fd, &e->rom_off, &e->rom_size)) {
             e->rom_pos = 0;
             uint8_t *iobuf = av_malloc(65536);
+            if (!iobuf) goto no_memory;
             e->avio = avio_alloc_context(iobuf, 65536, 0, e, rom_avio_read, NULL, rom_avio_seek);
+            if (!e->avio) { av_free(iobuf); goto no_memory; }
             e->fmt = avformat_alloc_context();
+            if (!e->fmt) goto no_memory;
             e->fmt->pb = e->avio;
             LOG("[movie] streaming %s from romfs.bin (off=%#llx size=%llu)\n", rel,
                 (unsigned long long)e->rom_off, (unsigned long long)e->rom_size);
         }
         if (!e->fmt || avformat_open_input(&e->fmt, NULL, NULL, NULL) < 0) {
             LOG("[movie] cannot open %s\n", host);
+            ex_close(e);
             c->x[0] = 1;
             return;
         }
     }
     if (avformat_find_stream_info(e->fmt, NULL) < 0) {
         LOG("[movie] cannot find stream info for %s\n", host);
+        ex_close(e);
         c->x[0] = 1;
         return;
     }
     e->pkt = av_packet_alloc();
+    if (!e->pkt) goto no_memory;
     e->ntracks = 0;
     // the opening at launch can always be skipped, vanilla and randomizer (with no save yet the game forces it)
     e->skippable = rel && (strstr(rel, "movie/opening.webm") || strstr(rel, "Movie/Startup.webm") || strstr(rel, "Movie/Title.webm"));
     if (e->skippable) g_skip_pressed_at = 0;  // (a press that ended the title's attract replay isn't for this one)
-    for (unsigned i = 0; i < e->fmt->nb_streams && e->ntracks < 16; i++)
+    for (unsigned i = 0; i < e->fmt->nb_streams && i < 64 && e->ntracks < 16; i++)
         if (e->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ||
             (e->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && g_settings.movie_audio && !getenv("LARECOMP_NO_MOVIE_AUDIO")))
             e->map[e->ntracks++] = (int)i;
     c->x[0] = 0;
+    return;
+no_memory:
+    LOG("[movie] cannot allocate extractor buffers\n");
+    ex_close(e);
+    c->x[0] = 1;
 }
 
 static void ex_set_data_source_uri(Cpu *c) { ex_open_path(c, (const char *)(uintptr_t)c->x[1]); }
@@ -299,7 +325,7 @@ static void ex_get_track_config(Cpu *c) {
     int i = (int)c->x[1];
     MediaData *m = md(c->x[2]);
     md_clear(m);
-    if (!e->fmt || i >= e->ntracks) { c->x[0] = 1; return; }
+    if (!e->fmt || i < 0 || i >= e->ntracks) { c->x[0] = 1; return; }
     AVStream *s = e->fmt->streams[e->map[i]];
     AVCodecParameters *p = s->codecpar;
     m->codecpar = p;
@@ -398,8 +424,7 @@ static void movie_track(int kind, void *p, bool add) {
 
 static void ex_dtor(Cpu *c) {
     Extractor *e = self_state(c);
-    if (e && e->fmt) avformat_close_input(&e->fmt);
-    if (e && e->avio) { av_freep(&e->avio->buffer); avio_context_free(&e->avio); }
+    ex_close(e);
     if (e) movie_track(0, e, false);
     c->x[0] = 0;
 }
@@ -845,8 +870,7 @@ static void dec_dtor(Cpu *c) {
 RT_ON_RESET(movie_reset) {
     for (int i = 0; i < MAX_MOVIE_OBJS; i++) {
         Extractor *e = g_movie_objs[0][i];
-        if (e && e->fmt) avformat_close_input(&e->fmt);
-        if (e && e->avio) { av_freep(&e->avio->buffer); avio_context_free(&e->avio); }
+        ex_close(e);
         Decoder *d = g_movie_objs[1][i];
         if (d && d->ctx) avcodec_free_context(&d->ctx);
         g_movie_objs[0][i] = g_movie_objs[1][i] = NULL;

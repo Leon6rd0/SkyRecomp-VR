@@ -644,7 +644,8 @@ void vr_poll(void) {
     // Between frames (the game waiting, e.g. on the name entry dialog: only re-presents, no frame begun yet) the
     // last frame's display time: with 0 the controllers aren't synced at all (no menu pointer).
     static XrTime last_time;
-    if (frame.display_time) last_time = frame.display_time;
+    if (!running) last_time = 0;  // the previous session's predicted time is stale after standby
+    else if (frame.display_time) last_time = frame.display_time;
     vr_input_sync(running ? local_space : XR_NULL_HANDLE, last_time, reference_valid ? reference_pose : NULL);
 }
 

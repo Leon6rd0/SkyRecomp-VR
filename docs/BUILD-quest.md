@@ -142,4 +142,73 @@ opens that image for storage. Keep both the data and personal APK local.
 4. Check frame pacing in gameplay. Movie frame rates do not predict the
    cost of rendering a 3D scene. Test saves, maps, inventory and the ending.
 
+### Vulkan driver and texture diagnostics
+
+Check the app log for the GPU, driver name and version, Vulkan 1.3 features
+and the OpenXR stereo swapchain. The Quest VR path uses SDL for events and
+renders the menu offscreen. It does not allocate a second swapchain for
+the Android window. The desktop path still uses a window swapchain.
+
+To query the system driver independently, from this checkout on a Linux
+x86-64 host with the Android NDK and one connected Quest in developer mode,
+run the following commands. The temporary test folder contains only the
+probe executable.
+
+```sh
+(
+    set -eu
+    toolchain="${ANDROID_NDK_HOME:?}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+    local_dir=$(mktemp -d)
+    trap 'rm -f "$local_dir/probe" && rmdir "$local_dir"' EXIT
+    "$toolchain/aarch64-linux-android34-clang" -O2 tools/test_quest_formats.c -lvulkan -o "$local_dir/probe"
+    remote_dir=$(adb shell mktemp -d /data/local/tmp/quest-formats-XXXXXX | tr -d '\r')
+    case "$remote_dir" in /data/local/tmp/quest-formats-??????) ;; *) exit 1 ;; esac
+    adb push "$local_dir/probe" "$remote_dir/probe"
+    result=0
+    adb shell "chmod 700 $remote_dir/probe && $remote_dir/probe" || result=$?
+    adb shell "rm -f $remote_dir/probe && rmdir $remote_dir"
+    exit "$result"
+)
+```
+
+Compare the version in the probe with the app log. A per-app driver can
+differ from the system driver. On the tested Quest 3, both reported
+Adreno 740 driver `0x80345009` with Vulkan 1.3.295. All 102 combinations
+of image format and usage were available. These are capability queries
+for BC, ASTC LDR, common color and depth formats. They do not test actual
+texel values or guarantee that every scene is rendered correctly.
+
+### Frame pacing
+
+Quest defaults to the existing adaptive resolution mode, with a 0.70
+floor and a 1.00 ceiling. Saved VR settings take precedence. To keep a
+fixed scale, set `dynamic_resolution = false` in the `[VR]` section of
+`skyrecomp.ini`. The desktop defaults are unchanged.
+
+In a short Quest 3 comparison after the opening movie, the same 3D
+sequence ran at about 27 FPS at 1.00 and 32 FPS after scaling down to
+0.70. Both were below the 72 Hz display rate. These are steady intervals
+from a single run, excluding standby, transitions and wake-up. The
+trade-off is lower sharpness under load. Movie rates are not 3D rates.
+
+### Stability checks
+
+- The guest address range is virtual memory. Compare Android process PSS
+  from `adb shell dumpsys meminfo io.github.skyrecomp.quest` with the
+  separate Vulkan Memory Allocator (VMA) figures in the app log. They
+  overlap and should not be added together.
+- Check that the stereo session stops on standby and restarts on wake.
+  SDL pauses audio in the background. The freeze watchdog ignores that
+  interval and grants a fresh timeout after the activity resumes.
+- Press and hold the left stick, then lose focus before releasing it.
+  The incomplete gesture should not toggle settings or become a tap.
+  The input sampling test also checks paired controller attributes and
+  that an open menu captures the controller's movie buttons.
+- Play the opening normally. The first viewing can be mandatory. Do not
+  force a seek through a timed story sequence.
+- Repeat the map and inventory checks with a save near the Loftwing
+  quest. Check Mia's face by day and the nearby trees against the
+  same scene. These [reported issues](video-review.md) still need
+  scene-specific validation.
+
 No game files or generated Nintendo code belong in a distributable APK.

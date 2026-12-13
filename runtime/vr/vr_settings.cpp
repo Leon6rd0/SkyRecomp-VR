@@ -16,7 +16,7 @@
 
 
 namespace {
-constexpr VRConfig kDefaults = {1.0f, true, false, 0.7f, 100.0f, 0, 0.0f, 0.0f, true, 0};
+constexpr VRConfig kDefaults{};  // use the platform defaults in vr_settings.h
 
 std::string trim(std::string value) {
     const auto non_space = [](unsigned char c) { return !std::isspace(c); };

@@ -604,8 +604,14 @@ void input_frame(uint64_t frame) {
 
 extern bool menu_input_captured(void);  // runtime/ui/menu.mm: overlay menu or name entry up (it has the keys / pad)
 
-// Buttons held right now (keyboard, gamepad, test script), independent of whether the game polls (movies).
-uint64_t input_buttons_now(void) { return (menu_input_captured() ? 0 : key_buttons | pad_buttons) | script_buttons; }
+// The opening movie checks for a skip independently of the game's HID polls.
+uint64_t input_buttons_now(void) {
+    uint64_t buttons = script_buttons;
+    if (menu_input_captured()) return buttons;
+    VrJoyConState vr;
+    if (vr_joycon_state(&vr)) buttons |= vr.buttons;
+    return buttons | key_buttons | pad_buttons;
+}
 
 static int32_t clamp_axis(int32_t v) { return v > 32767 ? 32767 : v < -32767 ? -32767 : v; }
 

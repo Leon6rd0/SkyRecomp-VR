@@ -2,7 +2,9 @@
 // from the runtime. Include only where SKYRECOMP_HAS_OPENXR is set.
 #pragma once
 
+#ifndef XR_USE_GRAPHICS_API_VULKAN
 #define XR_USE_GRAPHICS_API_VULKAN
+#endif
 #define XR_NO_PROTOTYPES
 #ifdef __ANDROID__
 #include <jni.h>  // (openxr_platform.h: the Android instance structures)

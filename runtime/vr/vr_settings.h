@@ -24,7 +24,11 @@ typedef struct VRConfig {
         ;                                // draw the left eye in the desktop window while VR is running
     bool dynamic_resolution
 #ifdef __cplusplus
+#ifdef __ANDROID__
+        = true
+#else
         = false
+#endif
 #endif
         ;                                // adapt VR resolution to the OpenXR display-time budget
     float dynamic_resolution_min

@@ -115,11 +115,24 @@ int main(void) {
     CHECK(!vr_rig_is_link_draw(camera, sizeof camera, NULL, 0, 100, (uint64_t)(uintptr_t)item_mesh, sizeof item_mesh));
     CHECK(vr_rig_is_link_draw(camera, sizeof camera, body, sizeof body, 1000, (uint64_t)(uintptr_t)body_mesh,
                               sizeof body_mesh));
-    for (int i = 0; i < 26; i++) body[i * 12 + 3] = body[i * 12 + 7] = body[i * 12 + 11] = 1000;
+    // Outside the recognition radius but still inside the 500-unit
+    // rejection distance for unrelated characters using a shared mesh.
+    for (int i = 0; i < 26; i++) body[i * 12 + 3] = 200;
     CHECK(vr_rig_is_link_draw(camera, sizeof camera, body, sizeof body, 1000, (uint64_t)(uintptr_t)body_mesh,
                               sizeof body_mesh));
     CHECK(!vr_rig_is_link_draw(camera, sizeof camera, body, sizeof body, 1000, (uint64_t)(uintptr_t)other_mesh,
                                sizeof other_mesh));
+
+    // Once seen far away it must be visible, also on returning to 200.
+    for (int i = 0; i < 26; i++) body[i * 12 + 3] = body[i * 12 + 7] = body[i * 12 + 11] = 1000;
+    CHECK(!vr_rig_is_link_draw(camera, sizeof camera, body, sizeof body, 1000, (uint64_t)(uintptr_t)body_mesh,
+                               sizeof body_mesh));
+    for (int i = 0; i < 26; i++) {
+        body[i * 12 + 3] = 200;
+        body[i * 12 + 7] = body[i * 12 + 11] = 0;
+    }
+    CHECK(!vr_rig_is_link_draw(camera, sizeof camera, body, sizeof body, 1000, (uint64_t)(uintptr_t)body_mesh,
+                               sizeof body_mesh));
 
     if (failures) return EXIT_FAILURE;
     printf("vr_rig: 3rd person = game camera, IPD, yaw-only reference, level horizon, offsets, 1st person anchor, "

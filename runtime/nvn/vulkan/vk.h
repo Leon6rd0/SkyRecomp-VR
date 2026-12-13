@@ -40,6 +40,7 @@ typedef struct {
     // VR fixed foveated shading (VK_KHR_fragment_shading_rate, attachment rates): texel size of the rate image and
     // the coarsest rates the device supports (exec.c vrs_*)
     bool vrs;
+    bool astc_ldr;  // feature enabled at device creation
     bool depth_bounds;
     bool multiview;  // (VR: VK_KHR_multiview, both eyes rendered by one pass)
     // GPU markers for profilers (Radeon GPU Profiler, RenderDoc): SKYRECOMP_GPU_MARKERS=1 (VK_EXT_debug_utils labels)

@@ -31,14 +31,20 @@
 // Everything readable/writable from the start, like macOS: the guest maps at 4K granularity, and untouched pages
 // cost nothing (MAP_NORESERVE: the 12 GB window doesn't count against overcommit).
 bool plat_reserve_guest(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return false;
     void *p = mmap((void *)(uintptr_t)lo, hi - lo, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (p != MAP_FAILED && p == (void *)(uintptr_t)lo) return true;
+    if (p != MAP_FAILED && p == (void *)(uintptr_t)lo) {
+        __android_log_print(ANDROID_LOG_INFO, "SkyRecomp", "reserved guest address space (%llu MiB virtual, page %ld)",
+                            (unsigned long long)((hi - lo) >> 20), sysconf(_SC_PAGESIZE));
+        return true;
+    }
+    const int error = p == MAP_FAILED ? errno : EEXIST;
     if (p != MAP_FAILED) munmap(p, hi - lo);  // (kernels before 4.17: just a hint)
     // An app's layout comes from the system's zygote process and only changes when the headset restarts. This runs
     // while the library loads, before the log is set up: say what is in the way straight to logcat.
     __android_log_print(ANDROID_LOG_ERROR, "SkyRecomp", "guest address range %llx-%llx is not free (%s); in the way:",
-                        (unsigned long long)lo, (unsigned long long)hi, strerror(errno));
+                        (unsigned long long)lo, (unsigned long long)hi, strerror(error));
     FILE *maps = fopen("/proc/self/maps", "r");
     char line[512];
     int shown = 0;
