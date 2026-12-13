@@ -391,6 +391,12 @@ void vr_rig_current_anchor(VrRigAnchor *a, const float *game_view) {
     }
 }
 
+bool vr_rig_follow_anchor(VrRigAnchor *anchor) {
+    if (g_rig.mode != 0 || !g_rig.have_game_view || g_settling) return false;
+    vr_rig_current_anchor(anchor, g_rig.game_view);
+    return true;
+}
+
 static bool same_view(const float a[12], const float b[12]) {
     for (int i = 0; i < 12; i++)
         if (fabsf(a[i] - b[i]) > ((i & 3) == 3 ? 1e-3f * (1.0f + fabsf(a[i])) : 1e-5f)) return false;

@@ -134,6 +134,17 @@ int main(void) {
     CHECK(!vr_rig_is_link_draw(camera, sizeof camera, body, sizeof body, 1000, (uint64_t)(uintptr_t)body_mesh,
                                sizeof body_mesh));
 
+    // Use the effective camera mode, including automatic third-person
+    // sequences while the user still prefers first person.
+    g_vr_config.view_mode = 1;
+    VrRigAnchor follow;
+    g_rig.mode = 1;
+    CHECK(!vr_rig_follow_anchor(&follow));
+    g_rig.mode = 0;
+    CHECK(vr_rig_follow_anchor(&follow));
+    g_rig.have_game_view = false;
+    CHECK(!vr_rig_follow_anchor(&follow));
+
     if (failures) return EXIT_FAILURE;
     printf("vr_rig: 3rd person = game camera, IPD, yaw-only reference, level horizon, offsets, 1st person anchor, "
            "room-scale steps OK\n");

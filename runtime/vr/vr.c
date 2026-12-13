@@ -25,6 +25,7 @@
 #include "vr_xr.h"
 #include "nvn/vulkan/StereoCameraHook.h"
 #include "vr_rig.h"
+#include "vr_vignette.h"
 #include "vr_settings.h"
 #include "vr_stereo_cull.h"
 #include "vr_hud.h"
@@ -621,6 +622,11 @@ void vr_poll(void) {
                     extern void input_controller_style_changed(void);
                     input_controller_style_changed();  // (the game opens the Joy-Con pair's motion sensors)
                     set_status("OpenXR stereo rendering active");
+                    LOG("[vr] preferred view %s, vignette %.2f, resolution %.2fx (%s), aniso %dx, watercolor %d\n",
+                        g_vr_config.view_mode == 1 ? "first person" : "third person",
+                        g_vr_config.third_person_vignette, g_vr_config.resolution_scale,
+                        g_vr_config.dynamic_resolution ? "adaptive" : "fixed",
+                        g_settings.aniso, g_settings.watercolor_filter);
                 }
             } else if (state == XR_SESSION_STATE_FOCUSED) {
                 atomic_store(&focus_requested, true);
@@ -1039,6 +1045,14 @@ bool vr_record_eye_copies(void *command_buffer, void *left_image, void *right_im
     VkImage dst = images[frame.image].image;
     const bool freeze = freeze_next, frame_3d = frame_3d_next;
     freeze_next = frame_3d_next = false;
+    static VrVignette vignette;
+    extern bool menu_input_captured(void), vr_game_paused(void);
+    const bool live_scene = frame_3d && !freeze && !g_cinema && !g_black_background &&
+                            !menu_input_captured() && !vr_game_paused();
+    VrRigAnchor follow;
+    const bool third = live_scene && vr_rig_follow_anchor(&follow);
+    const float shade = vr_vignette_step(&vignette, third ? &follow : NULL, frame.display_time,
+                                          vr_rig_units_per_metre(), live_scene, g_vr_config.third_person_vignette);
     if (g_cinema || g_black_background) {  // Video and black title cards replace the world behind their lettering.
         barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_CLEAR_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1141,6 +1155,18 @@ bool vr_record_eye_copies(void *command_buffer, void *left_image, void *right_im
     barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
             VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    if (shade > 0.005f) {
+        extern void vk_vr_vignette(VkCommandBuffer, VkImage, VkFormat, uint32_t, uint32_t, const float [2][8]);
+        float params[2][8];
+        for (int eye = 0; eye < 2; eye++) {
+            const XrFovf *f = &frame.views[eye].fov;
+            vr_vignette_params(params[eye], shade, f->angleLeft, f->angleRight, f->angleUp, f->angleDown);
+        }
+        vk_vr_vignette(cb, dst, swapchain_format, eye_width, eye_height, params);
+        static bool logged;
+        if (!logged) LOG("[vr] third-person motion vignette active\n");
+        logged = true;
+    }
     frame.copied = true;
     return true;
 }

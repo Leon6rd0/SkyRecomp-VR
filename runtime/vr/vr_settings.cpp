@@ -66,6 +66,8 @@ void validate(VRConfig &config) {
     if (!std::isfinite(config.camera_distance_offset)) config.camera_distance_offset = kDefaults.camera_distance_offset;
     config.resolution_scale = std::clamp(config.resolution_scale, 0.5f, 2.0f);
     config.dynamic_resolution_min = std::clamp(config.dynamic_resolution_min, 0.5f, config.resolution_scale);
+    if (!std::isfinite(config.third_person_vignette)) config.third_person_vignette = kDefaults.third_person_vignette;
+    config.third_person_vignette = std::clamp(config.third_person_vignette, 0.0f, 1.0f);
     config.world_scale = std::clamp(config.world_scale, 50.0f, 200.0f);
     config.camera_height_offset = std::clamp(config.camera_height_offset, -50.0f, 50.0f);
     config.camera_distance_offset = std::clamp(config.camera_distance_offset, -100.0f, 100.0f);
@@ -119,6 +121,7 @@ std::vector<std::string> vr_lines() {
             "dynamic_resolution_min = " + resolution_min.str(),
             "world_scale = " + world.str(),
             "view_mode = " + std::to_string(g_vr_config.view_mode),
+            "third_person_vignette = " + std::to_string(g_vr_config.third_person_vignette),
             "move_direction = " + std::to_string(g_vr_config.move_direction),
             "turn_mode = " + std::to_string(g_vr_config.turn_mode),
             "door_mode = " + std::to_string(g_vr_config.door_mode),
@@ -175,6 +178,7 @@ extern "C" void LoadVRConfig(const char *filepath) {
         else if (key == "dynamic_resolution_min") parse_float(value, g_vr_config.dynamic_resolution_min);
         else if (key == "world_scale") parse_float(value, g_vr_config.world_scale);
         else if (key == "view_mode") parse_int(value, g_vr_config.view_mode);
+        else if (key == "third_person_vignette") parse_float(value, g_vr_config.third_person_vignette);
         else if (key == "move_direction") parse_int(value, g_vr_config.move_direction);
         else if (key == "turn_mode") parse_int(value, g_vr_config.turn_mode);
         else if (key == "door_mode") parse_int(value, g_vr_config.door_mode);

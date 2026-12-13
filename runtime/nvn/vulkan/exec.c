@@ -5773,6 +5773,7 @@ static void copy_texture(const TexRefRec *src, const TexRefRec *dst, uint64_t fl
 static VkPipelineLayout present_layout;
 static VkDescriptorSetLayout present_set_layout;
 
+enum { PRESENT_VIGNETTE = 3 };
 static VkPipeline present_pipeline_srgb(VkFormat fmt, bool over, bool quad, int srgb);
 static VkPipeline present_pipeline_ex(VkFormat fmt, bool over, bool quad) { return present_pipeline_srgb(fmt, over, quad, false); }
 static VkPipeline present_pipeline(VkFormat fmt) { return present_pipeline_ex(fmt, false, false); }
@@ -5801,7 +5802,8 @@ static VkPipeline present_pipeline_srgb(VkFormat fmt, bool over, bool quad, int 
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT,
          .module = vk_builtin_shader(quad ? "hud_quad.vert" : "present.vert"), .pName = "main"},
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-         .module = vk_builtin_shader(srgb == 2 ? "present_decode.frag" : srgb ? "present_srgb.frag" : over ? "present_over.frag" : "present.frag"), .pName = "main"}};
+         .module = vk_builtin_shader(srgb == PRESENT_VIGNETTE ? "vr_vignette.frag" : srgb == 2 ? "present_decode.frag" :
+                                     srgb ? "present_srgb.frag" : over ? "present_over.frag" : "present.frag"), .pName = "main"}};
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -6252,11 +6254,9 @@ void vk_present_hud_quad(VkCommandBuffer cb, TexBackend *b, const float mvp[16],
     vkCmdDraw(cb, 6, 1, 0, 0);
 }
 
-// (device.c, VR) The HUD panel drawn into one eye's swapchain image (vr_eye_panel), over the world: src (the game's 2D
-// layer, encoded values) decoded for the sRGB eye image; mvp: column-major clip-from-panel; rect: the part shown.
-void vk_vr_panel_into_eye(VkCommandBuffer cb, void *image, uint32_t format, uint32_t w, uint32_t h, uint32_t layer,
-                          TexBackend *src, const float mvp[16], const float rect[4], bool flip, bool opaque) {
-    if (!image || !src || !src->image) return;
+// Share the swapchain view cache and load/store setup between the mask and HUD.
+static void begin_eye_overlay(VkCommandBuffer cb, void *image, uint32_t format,
+                              uint32_t w, uint32_t h, uint32_t layer) {
     enum { WRAPS = 8 };
     static TexBackend wrap[WRAPS];
     static int next;
@@ -6281,6 +6281,42 @@ void vk_vr_panel_into_eye(VkCommandBuffer cb, void *image, uint32_t format, uint
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
                           .colorAttachmentCount = 1, .pColorAttachments = &ca};
     vkCmdBeginRendering(cb, &ri);
+}
+
+// Draw after copying the clean world to the freeze image and before the
+// HUD. The premultiplied blend leaves the centre untouched.
+void vk_vr_vignette(VkCommandBuffer cb, VkImage image, VkFormat format, uint32_t w, uint32_t h,
+                    const float params[2][8]) {
+    VkPipeline p = present_pipeline_srgb(format, true, false, PRESENT_VIGNETTE);
+    const VkViewport vp = {0, 0, (float)w, (float)h, 0, 1};
+    const VkRect2D sc = {{0, 0}, {w, h}};
+    for (uint32_t eye = 0; eye < 2; eye++) {
+        begin_eye_overlay(cb, (void *)image, format, w, h, eye);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdSetViewport(cb, 0, 1, &vp);
+        vkCmdSetScissor(cb, 0, 1, &sc);
+        vkCmdPushConstants(cb, present_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, 8 * sizeof(float), params[eye]);
+        vkCmdDraw(cb, 3, 1, 0, 0);
+        vkCmdEndRendering(cb);
+    }
+    // The in-eye HUD, when present, loads the result in a separate pass.
+    VkMemoryBarrier2 memory = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
+    VkDependencyInfo dep = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+                            .memoryBarrierCount = 1, .pMemoryBarriers = &memory};
+    vkCmdPipelineBarrier2(cb, &dep);
+}
+
+// (device.c, VR) The HUD panel drawn into one eye's swapchain image (vr_eye_panel), over the world: src (the game's 2D
+// layer, encoded values) decoded for the sRGB eye image; mvp: column-major clip-from-panel; rect: the part shown.
+void vk_vr_panel_into_eye(VkCommandBuffer cb, void *image, uint32_t format, uint32_t w, uint32_t h, uint32_t layer,
+                          TexBackend *src, const float mvp[16], const float rect[4], bool flip, bool opaque) {
+    if (!image || !src || !src->image) return;
+    begin_eye_overlay(cb, image, format, w, h, layer);
     VkPipeline p = present_pipeline_srgb((VkFormat)format, !opaque, true, 2);
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
     VkDescriptorImageInfo ii = {vk_default_sampler(true), raw_view(src), VK_IMAGE_LAYOUT_GENERAL};

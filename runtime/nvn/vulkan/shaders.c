@@ -266,6 +266,19 @@ static const char *builtin_src(const char *name, int *stage) {
                "  uv = pc.rect.xy + uv * pc.rect.zw;\n"
                "}\n";
     }
+    if (!strcmp(name, "vr_vignette.frag")) {
+        *stage = STAGE_FRAGMENT;
+        // present.vert interpolates view tangents. The mask is black in
+        // both linear and sRGB targets and needs no sampled texture.
+        return "#version 450\n"
+               "layout(push_constant) uniform P { vec4 a; vec4 crop; } pc;\n"
+               "layout(location = 0) in vec2 uv;\n"
+               "layout(location = 0) out vec4 o;\n"
+               "void main() {\n"
+               "  float alpha = pc.a.w * smoothstep(pc.a.y, pc.a.z, dot(uv, uv));\n"
+               "  o = vec4(0.0, 0.0, 0.0, alpha);\n"
+               "}\n";
+    }
     if (!strcmp(name, "present_decode.frag")) {  // (VR: the 2D layer's encoded values into an sRGB eye image)
         *stage = STAGE_FRAGMENT;
         return "#version 450\n"

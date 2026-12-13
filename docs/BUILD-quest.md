@@ -191,6 +191,39 @@ sequence ran at about 27 FPS at 1.00 and 32 FPS after scaling down to
 from a single run, excluding standby, transitions and wake-up. The
 trade-off is lower sharpness under load. Movie rates are not 3D rates.
 
+### First person and camera comfort
+
+Quest prefers first person when the game supplies a valid player eye
+position. The game camera still takes over for distant shots, flight and
+some interactions. The View section of VR Options includes a slider for
+**3rd Person Vignette**. Existing preferences override platform defaults.
+
+The vignette follows the movement of the game camera before head tracking.
+It darkens the edges of both eyes during third-person motion and fades
+out at rest or when first person resumes. The HUD is drawn separately.
+The effect is disabled while paused, in the options menu and during
+flat video. Set the slider to 0 to disable it everywhere.
+
+For a sharper image at a higher GPU cost, merge these settings into
+`skyrecomp.ini`. Keep the global keys above the section headers. The
+fixed scale uses the OpenXR eye size even when the frame rate drops.
+The filter settings affect how existing textures are displayed.
+
+```ini
+aniso = 4
+watercolor_filter = off
+vr_foveation = 0
+
+[VR]
+view_mode = 1
+third_person_vignette = 1.00
+dynamic_resolution = false
+resolution_scale = 1.00
+```
+
+To prioritize frame rate again, set `dynamic_resolution = true`.
+The vignette and texture filtering can be configured independently.
+
 ### Stability checks
 
 - The guest address range is virtual memory. Compare Android process PSS

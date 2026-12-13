@@ -1,8 +1,8 @@
 // VR camera rig: where the headset's eyes are in the game world (runtime/vr_rig.c).
 //
-//   3rd person (default)  the anchor is the game's own camera; the head moves relative to it. Level horizon keeps
+//   3rd person            the anchor is the game's own camera; the head moves relative to it. Level horizon keeps
 //                         its yaw and position but drops its pitch and roll; camera offsets move it up / back.
-//   1st person            the anchor is Link's eye point (runtime/hle/player.c), facing where the game camera looked
+//   1st person (Quest)    the anchor is Link's eye point (runtime/hle/player.c), facing where the game camera looked
 //                         on entry (not turned by Link turning); falls back to 3rd person
 //                         while Link's eye point is unknown (title, loading)
 // Both: the head pose is taken relative to the reference (the head when tracking started or was recentred, yaw
@@ -75,6 +75,8 @@ typedef struct VrRigAnchor {
     float rotation[9];  // anchor axes -> world, row-major (OpenXR-style anchor axes: x right, y up, -z forward)
     float origin[3];    // world
 } VrRigAnchor;
+// Current third-person camera before either eye's tracked pose is applied.
+bool vr_rig_follow_anchor(VrRigAnchor *anchor);
 // 3rd person: the game camera (its view, row-major 3x4 world -> camera), optionally levelled and offset (game units).
 void vr_rig_anchor_camera(VrRigAnchor *a, const float game_view[12], bool level, float height, float distance);
 // 1st person: a point and a yaw.

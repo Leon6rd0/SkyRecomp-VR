@@ -43,9 +43,22 @@ typedef struct VRConfig {
         ;                                // game units per metre (50..200)
     int view_mode
 #ifdef __cplusplus
+#ifdef __ANDROID__
+        = 1
+#else
         = 0
 #endif
+#endif
         ;                                // 0: third-person follow, 1: first-person head
+    float third_person_vignette
+#ifdef __cplusplus
+#ifdef __ANDROID__
+        = 1.0f
+#else
+        = 0.0f
+#endif
+#endif
+        ;                                // 0..1, only while the follow camera moves
     float camera_height_offset
 #ifdef __cplusplus
         = 0.0f

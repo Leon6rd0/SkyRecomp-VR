@@ -903,8 +903,13 @@ static void tab_vr_options(void) {
                           "The apparent scale of the world, expressed as game units per metre. 100% is the default; "
                           "lower values make the world feel larger and higher values make it feel smaller.");
     static const char *view_modes[] = {"3rd Person", "1st Person"};
-    changed |= opt_choice("Default View Mode", &g_vr_config.view_mode, view_modes, 2, 0,
-                          "3rd Person follows Link from the game camera. 1st Person places the view at Link's head.");
+    const VRConfig view_defaults{};
+    changed |= opt_choice("Default View Mode", &g_vr_config.view_mode, view_modes, 2, view_defaults.view_mode,
+                          "1st Person places the view at Link's head. The game camera takes over during some sequences.");
+    changed |= opt_slider("3rd Person Vignette", &g_vr_config.third_person_vignette, 0.0f, 1.0f, 0.05f,
+                          view_defaults.third_person_vignette, "%.2f",
+                          "Darkens the edges when the game moves the third-person camera. Turning your head alone "
+                          "leaves the view clear. Set to zero to disable.");
     static const char *move_dirs[] = {"Head", "Left Controller", "Right Controller"};
     changed |= opt_choice("Movement Direction", &g_vr_config.move_direction, move_dirs, 3, 0,
                           "Which way pushing the movement stick forward walks Link: where you look (Head), or where a "
