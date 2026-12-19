@@ -24,6 +24,7 @@
 #include "../../vr/vr.h"
 #include "../../vr/vr_panel_bounds.h"
 #include "../../vr/vr_rig.h"
+#include "../../vr/vr_arms.h"
 #include "multiview.h"
 #include "../paint_filter.h"
 #include "../output_scale.h"
@@ -2847,6 +2848,8 @@ static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
 // largest depth target (the main view's: reflections and shadows draw into smaller ones), and eye 0's depth is that
 // target.
 static bool g_aim_draw;
+static bool g_arm_draw;
+static VrArmPalette g_arm_palette;
 static NvnTexture *g_aim_depth;
 static uint64_t g_aim_main_frame[2] = {~0ull, ~0ull};
 static uint32_t g_aim_main_w[2];
@@ -3000,6 +3003,11 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
             }
             return ubo_span(patched, size);
         }
+    }
+    if (g_arm_draw && stage == 0 && (idx == 3 || idx == 4)) {
+        const void *data = idx == 3 ? g_arm_palette.position : g_arm_palette.normal;
+        const size_t bytes = sizeof g_arm_palette.position;
+        return ubo_span(vk_transient_copy(data, bytes, 256), bytes);
     }
     if (stage == 0 && idx == g_skin_bone_idx && size >= 48) {  // (the Slingshot's bones: moved with its hand - vr_rig.c)
         extern bool vr_rig_skin_transform(float T[12]);
@@ -4360,6 +4368,7 @@ static void draw(CmdRec *r, bool indexed) {
     if (menu_sub) g_hud_sub_from = g_menu_screen, g_hud_sub_to = &g_hud_tex;
     eye_memo_rec = r;
     draw_(r, indexed);
+    g_arm_draw = false;
     g_aim_draw = false;  // (VR aiming: set by hud_route for this draw only)
     linear_rt_writeback();
     eye_memo_rec = NULL;
@@ -4630,6 +4639,9 @@ static void hud_mark_scene_targets(Prog *pr) {
 
 static uint64_t prof_tp_;
 static void draw_(CmdRec *r, bool indexed) {
+    const VrArmVertex *arm_vertices = NULL;
+    unsigned arm_count = 0;
+    g_arm_draw = false;
     if (mv_skip()) { stat_mv_skipped++; return; }  // (VR multiview: eye 0's pass drew it in both eyes)
     if (prof) prof_tp_ = SDL_GetTicksNS();
     if (!st.program) { stat_skipped++; return; }
@@ -4791,7 +4803,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     vr_rig_set_hand_draw(-1);
     if (vr_stereo_active() && pr->vi) {
-        // VR 1st person: Link's own skinned draws are skipped (both eyes), like the game's own 1st-person view.
+        // Hide the player in first person, except confirmed arm triangles in the original outfit.
         // Only a bone slot the vertex shader reads counts: bindings stay bound for later, unskinned draws.
         const Range cam = st.ubuf[0][0];
         bool link = false, skinned = false;
@@ -4807,7 +4819,20 @@ static void draw_(CmdRec *r, bool indexed) {
         if (!skinned && cam.addr)
             link = vr_rig_is_link_draw((const float *)(uintptr_t)cam.addr, cam.size, NULL, 0, r->x[2], st.vbuf[0].addr,
                                        st.vbuf[0].size);
-        if (link) { stat_skipped++; return; }
+        if (link && skinned && !indexed && r->x[0] == 4 && !r->x[1] && r->x[4] <= 1 &&
+            st.nstream == 1 && st.stream[0][0] == sizeof(VrArmVertex) && !st.stream[0][1] &&
+            st.nattrib >= 5 && st.attrib[0] == 11 && st.attrib[1] == (34 | 4 << 13) &&
+            st.attrib[2] == (34 | 16 << 13) && st.attrib[3] == (37 | 28 << 13) &&
+            st.attrib[4] == (22 | 32 << 13) && st.vbuf[0].addr &&
+            r->x[2] <= st.vbuf[0].size / sizeof(VrArmVertex) && st.ubuf[0][3].addr &&
+            st.ubuf[0][4].addr && st.ubuf[0][4].size == st.ubuf[0][3].size &&
+            (pr->vi->cbuf_mask & (3u << 6)) == (3u << 6)) {
+            const Range bones = st.ubuf[0][3];
+            arm_count = vr_rig_arm_draw((const void *)(uintptr_t)st.vbuf[0].addr, r->x[2],
+                                        (const float *)(uintptr_t)bones.addr, bones.size, &g_arm_palette, &arm_vertices);
+        }
+        if (link && !arm_count) { stat_skipped++; return; }
+        g_arm_draw = arm_count != 0;
         {   // (RE, SKYRECOMP_DOOR_TRACE) draws near the door Link is at: which one is its leaf
             extern void vr_rig_door_probe(const float *slot0, uint64_t size0, bool skinned, const float *bones,
                                           uint64_t bone_bytes, uint64_t count, uint64_t vb, uint64_t vb_size);
@@ -4851,7 +4876,7 @@ static void draw_(CmdRec *r, bool indexed) {
             }
         }
         g_skin_bone_idx = -1;
-        if (skinned && cam.addr) {  // (the Slingshot in his hand, moved with it - vr_rig.c; RE: SKYRECOMP_VR_HAND_LOG)
+        if (!link && skinned && cam.addr) {  // (the Slingshot in his hand, moved with it - vr_rig.c; RE: SKYRECOMP_VR_HAND_LOG)
             extern void vr_rig_skinned_note(const float *slot0, uint64_t size0, const float *bones, uint64_t bone_bytes, uint64_t count);
             extern bool vr_rig_held_skin_draw(const float *slot0, uint64_t size0, const float *bones, uint64_t bone_bytes,
                                               uint64_t count);
@@ -5318,7 +5343,7 @@ static void draw_(CmdRec *r, bool indexed) {
 
     uint64_t prof_t2_ = prof ? SDL_GetTicksNS() : 0;
     // ---- indices (copied; the largest index bounds the vertex data copied below)
-    uint32_t first = 0, count = (uint32_t)r->x[2], inst, base_inst, max_index = 0;
+    uint32_t first = 0, count = arm_count ? arm_count : (uint32_t)r->x[2], inst, base_inst, max_index = 0;
     int32_t base_vertex = 0;
     VkSpan ib = {0};
     VkIndexType itype_vk = VK_INDEX_TYPE_UINT32;
@@ -5413,7 +5438,9 @@ static void draw_(CmdRec *r, bool indexed) {
     for (int s = 0; s < 17; s++) {
         if (!(k.used_streams & (1u << s))) continue;
         VkSpan sp;
-        if (s == ZERO_BINDING) {
+        if (s == 0 && arm_count) {
+            sp = vk_transient_copy(arm_vertices, arm_count * sizeof *arm_vertices, 16);
+        } else if (s == ZERO_BINDING) {
             static const float zero[4] = {0, 0, 0, 1};
             sp = vk_transient_copy(zero, 16, 16);
         } else {

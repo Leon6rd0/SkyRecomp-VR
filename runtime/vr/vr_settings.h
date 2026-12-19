@@ -3,6 +3,13 @@
 
 #include <stdbool.h>
 
+// Leave room for close sleeves when looking down on Quest.
+#if defined(__ANDROID__)
+#define VR_DEFAULT_NEAR_CLIP 5.0f
+#else
+#define VR_DEFAULT_NEAR_CLIP 15.0f
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif

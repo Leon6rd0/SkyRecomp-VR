@@ -48,7 +48,7 @@ Settings g_settings = {
     .vr_world_in_menus = true,
     .vr_dof = false,
     .vr_bloom = false,
-    .vr_near_clip = 15.0f,
+    .vr_near_clip = VR_DEFAULT_NEAR_CLIP,
     .reshade = true,
     .frame_rate = 60,
     .inv_keys = true,
@@ -255,7 +255,7 @@ void settings_load(void) {
         else if (!strcmp(key, "async_replay")) g_settings.async_replay = atoi(val) != 0;
         else if (!strcmp(key, "vr_near_clip")) {
             const float v = (float)atof(val);
-            g_settings.vr_near_clip = v >= 5.0f && v <= 40.0f ? v : 15.0f;
+            g_settings.vr_near_clip = v >= 5.0f && v <= 40.0f ? v : VR_DEFAULT_NEAR_CLIP;
         }
         else if (!strcmp(key, "reshade")) g_settings.reshade = atoi(val) != 0;
         else if (!strcmp(key, "vr")) g_settings.vr = atoi(val) != 0;

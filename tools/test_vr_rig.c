@@ -3,6 +3,7 @@
 #include "vr_rig.h"
 #include "vr_rig_internal.h"
 #include "vr_settings.h"
+#include "vr_arms.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -10,7 +11,29 @@
 
 // ---- what vr_rig.c links against in the game
 VRConfig g_vr_config = {.world_scale = 100.0f, .level_horizon = true};
-bool player_eye(float eye[3]) { (void)eye; return false; }
+static uint64_t frame;
+static bool missing;
+static float point[3] = {0, 150, 0};
+bool player_eye(float eye[3]) {
+    if (!missing && eye) memcpy(eye, point, sizeof point);
+    return !missing;
+}
+void player_trace_tick(uint64_t f) { (void)f; }
+void dispatch_trace_tick(uint64_t f) { (void)f; }
+void door_track(void) {}
+bool door_matrix(float m[12]) { (void)m; return false; }
+bool door_at(void) { return false; }
+bool vr_sword_out(void) { return false; }
+bool player_beetle_flying(void) { return false; }
+bool player_boss_lock(void) { return false; }
+void vr_aim_slingshot_seen(void) {}
+float door_open(void) { return 0; }
+float door_hinge_x(void) { return 0; }
+bool door_handle_hand(float w[3]) { (void)w; return false; }
+bool door_handle_pose(float f, float p[3], float *s, float a[9]) {
+    (void)f; (void)p; (void)s; (void)a; return false;
+}
+bool player_yaw(float *y) { (void)y; return false; }
 bool player_feet_y(float *y) { (void)y; return false; }
 bool sky_vr_camera_with_view(const float *m, const float *g, const float *v, const float *f, float n, float *o) {
     (void)m; (void)g; (void)v; (void)f; (void)n; (void)o; return false;
@@ -20,8 +43,11 @@ bool sky_vr_camera_direct(const float *m, const float *v, const float *f, float 
 }
 bool sky_vr_is_scene_camera(const float *u, uint64_t b) { (void)u; (void)b; return false; }
 bool sky_vr_is_scene_projection(const float *u, uint64_t b) { return u && b >= 28 * sizeof(float); }
-bool game_camera_view(float v[12]) { (void)v; return false; }
-uint64_t renderer_present_count(void) { return 0; }
+bool game_camera_view(float v[12]) {
+    if (g_rig.have_game_view && v) memcpy(v, g_rig.game_view, sizeof g_rig.game_view);
+    return g_rig.have_game_view;
+}
+uint64_t renderer_present_count(void) { return frame; }
 
 static int failures;
 #define CHECK(c) do { if (!(c)) { printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); failures++; } } while (0)
@@ -36,6 +62,120 @@ static void apply(const float v[12], const float p[3], float out[3]) {
 static void axis_angle(float q[4], float x, float y, float z, float degrees) {
     const float h = degrees * DEG * 0.5f;
     q[0] = x * sinf(h); q[1] = y * sinf(h); q[2] = z * sinf(h); q[3] = cosf(h);
+}
+
+// Orbit the game camera around the actor. Supply the same view to the previous draw and snapshot.
+static VrRigAnchor step(float yaw, float pitch, float distance) {
+    float c = cosf(yaw * DEG), s = sinf(yaw * DEG), u = cosf(pitch * DEG), v = sinf(pitch * DEG);
+    float m[12] = {c, 0, s, 0, -v * s, u, v * c, 0, -u * s, -v, u * c, -distance};
+    for (int r = 0; r < 3; r++)
+        for (int k = 0; k < 3; k++) m[4 * r + 3] -= m[4 * r + k] * point[k];
+    memcpy(g_rig.game_view, m, sizeof m);
+    g_rig.have_game_view = true;
+    frame++;
+    vr_rig_begin_frame();
+    VrRigAnchor a;
+    vr_rig_current_anchor(&a, m);
+    return a;
+}
+
+static void test_head_tracking(const float ref[7]) {
+    float block[28] = {0}, bones[110 * 12] = {0};
+    unsigned char mesh[96] = {4};
+    g_vr_config.view_mode = 1;
+    for (int i = 0; i < 5; i++) {
+        step(0, 0, 0);
+        CHECK(vr_rig_settling());
+        CHECK(vr_rig_is_link_draw(block, sizeof block, bones, sizeof bones, 1200, (uintptr_t)mesh, sizeof mesh));
+    }
+    step(0, 0, 0);
+    CHECK(!vr_rig_settling());
+    step(0, 0, 0);  // Body no longer drawn. Spawn fade must not restart.
+    CHECK(!vr_rig_settling());
+
+    // A full forward roll plus a game turn. Only real headset tilt reaches either eye.
+    VrRigAnchor a;
+    for (int i = 0; i <= 24; i++) {
+        point[0] += 2;
+        a = step(i * 5, i * 15, 400);
+        CHECK(g_rig.mode == 1);
+        for (int k = 0; k < 3; k++) CHECK(near(a.origin[k], point[k], .001f));
+        // The animated face moves around the body while the actor advances.
+        float t = 15 * i * DEG, face[3] = {point[0], point[1] + 65 * (cosf(t) - 1), 65 * sinf(t)}, pos[3];
+        cam_point(g_rig.game_view, face, pos);
+        for (int j = 0; j < 44; j++)
+            for (int k = 0; k < 3; k++) bones[12 * j + 4 * k + 3] = pos[k];
+        CHECK(vr_rig_is_link_draw(block, sizeof block, bones, 44 * 48, 500, (uintptr_t)mesh, sizeof mesh));
+        for (int side = -1; side <= 1; side += 2) {
+            float eye[7] = {0, 0, 0, 1, side * .032f, 1.6f, 0}, view[12];
+            for (int tilt = 0; tilt <= 30; tilt += 30) {
+                axis_angle(eye, 0, 0, 1, tilt);
+                CHECK(vr_rig_view(&a, ref, eye, 100, view));
+                CHECK(near(view[0], cosf(tilt * DEG), 1e-5f) && near(view[1], sinf(tilt * DEG), 1e-5f));
+                CHECK(near(view[8], 0, 1e-5f) && near(view[9], 0, 1e-5f) && near(view[10], 1, 1e-5f));
+            }
+        }
+    }
+    a = step(120, 0, 400);
+    CHECK(near(a.origin[0], point[0], .001f));
+    missing = true;
+    point[0] += 10;
+    for (int i = 0; i < 3; i++) {
+        VrRigAnchor held = step(90, 0, 400);
+        CHECK(g_rig.mode == 1 && near(held.origin[0], a.origin[0], .001f));
+        CHECK(near(held.rotation[0], 1, 1e-5f));
+        float eye[7] = {0}, v[12];
+        axis_angle(eye, 1, 0, 0, 10 * i);
+        eye[5] = ref[5];
+        CHECK(vr_rig_view(&held, ref, eye, 100, v) && near(v[9], -sinf(10 * i * DEG), 1e-5f));
+    }
+    missing = false;
+    a = step(90, 0, 400);
+    CHECK(g_rig.mode == 1 && near(a.origin[0], point[0], .001f) && near(a.rotation[0], 1, 1e-5f));
+    CHECK(!vr_rig_settling());
+
+    for (int i = 0; i < 19; i++) step(90, 0, 1800);
+    CHECK(g_rig.mode == 1);
+    step(90, 0, 1800);
+    CHECK(g_rig.mode == 0);
+    a = step(90, 0, 400);
+    CHECK(g_rig.mode == 1 && near(a.rotation[0], 1, 1e-5f));
+    vr_rig_recenter();
+    a = step(90, 0, 400);
+    CHECK(near(a.rotation[2], -1, 1e-5f));
+    vr_rig_toggle_view();
+    step(0, 0, 400);
+    CHECK(g_rig.mode == 0);
+    vr_rig_toggle_view();
+    a = step(0, 0, 400);
+    CHECK(g_rig.mode == 1 && near(a.rotation[0], 1, 1e-5f));
+}
+
+static void test_tracked_arms(const float ref[7]) {
+    static VrArmVertex mesh[3162];
+    static float bones[359*12];
+    const VrArmVertex *v;
+    VrArmPalette p;
+    float l[7] = {0,0,0,1,-.032f,1.6f,0}, r[7] = {0,0,0,1,.032f,1.6f,0};
+    float grip[7] = {0,0,0,1,.23f,1.28f,-.5f}, fov[4] = {-.8f,.8f,.8f,-.8f};
+    for (int i = 0; i < 6; ++i) {
+        mesh[i].slot = i < 3 ? 3 : 5;
+        mesh[i].p[0] = 14+i;
+    }
+    step(0,0,400);
+    vr_rig_set_grips(false, NULL, true, grip);
+    vr_rig_update_cull(ref, l, fov, r, fov);
+    bones[3*12+3] = 7;
+    CHECK(vr_rig_arm_draw(mesh,3162,bones,sizeof bones,&p,&v) == 6);
+    // Untracked left side uses the game joint. The tracked right wrist
+    // lands on the grip plus the hand offset, independent of eye separation.
+    CHECK(near(p.position[VR_ARM_STEPS][3], 7, .001f));
+    float *end = p.position[VR_ARM_SLOTS-1];
+    float wrist[3] = {23,-32,-444.5f};
+    for (int i = 0; i < 3; ++i)
+        CHECK(near(end[4*i+3] + (VR_UPPER+VR_LOWER)*end[4*i], wrist[i], .001f));
+    g_rig.mode = 0;
+    CHECK(!vr_rig_arm_draw(mesh,3162,bones,sizeof bones,&p,&v));
 }
 
 int main(void) {
@@ -145,8 +285,10 @@ int main(void) {
     g_rig.have_game_view = false;
     CHECK(!vr_rig_follow_anchor(&follow));
 
+    test_head_tracking(ref);
+    test_tracked_arms(ref);
     if (failures) return EXIT_FAILURE;
     printf("vr_rig: 3rd person = game camera, IPD, yaw-only reference, level horizon, offsets, 1st person anchor, "
-           "room-scale steps OK\n");
+           "room-scale steps and head tracking through rolls and fallback OK\n");
     return EXIT_SUCCESS;
 }

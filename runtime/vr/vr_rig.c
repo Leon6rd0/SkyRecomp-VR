@@ -1,5 +1,6 @@
 // VR camera rig (see vr_rig.h): the eye cameras, Link's own draws hidden in 1st person, and culling.
 #include "vr_rig_internal.h"
+#include "vr_arms.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -23,7 +24,6 @@ bool game_camera_view(float view[12]);  // runtime/hle/player.c: the game camera
 #endif
 
 // 1st person: geometry nearer than this is clipped (Link's own head around the eyes). SKYRECOMP_VR_NEAR overrides.
-#define FIRST_PERSON_NEAR 15.0f
 // 1st person -> theatre (3rd-person view) when the game camera is farther than this from Link's eye point, back
 // below THEATRE_LEAVE. Walking, the camera trails Link by ~400 units.
 #define THEATRE_ENTER 1500.0f
@@ -154,7 +154,7 @@ float vr_rig_camera_yaw(const float v[12]) { return atan2f(-v[8], -v[10]); }
 // ================================================================== state
 // Renderer thread: everything but the values the game thread reads (atomics).
 VrRigShared g_rig;
-static bool g_yaw_set;          // 1st person: g_yaw holds the anchor's facing
+static bool g_yaw_set;          // one stable world heading until a deliberate reset
 static float g_yaw;             // 1st person anchor facing (where the game camera looked on entry)
 static float g_swim_raise;      // current eye height added to the eye point (swimming), eased
 static bool g_water;            // this frame: the eye point / feet gap says Link is in water
@@ -189,7 +189,7 @@ float vr_rig_units_per_metre(void) {
     return s >= 10.0f && s <= 1000.0f ? s : 100.0f;
 }
 
-static float g_near_clip = FIRST_PERSON_NEAR;  // (VR Options > Near Clip: vr_rig_set_near_clip, from vr.c)
+static float g_near_clip = VR_DEFAULT_NEAR_CLIP;  // (VR Options > Near Clip: vr_rig_set_near_clip, from vr.c)
 void vr_rig_set_near_clip(float units) {
     if (units >= 1.0f && units <= 100.0f) g_near_clip = units;
 }
@@ -261,40 +261,66 @@ void vr_rig_begin_frame(void) {
     // view comes back once the camera follows Link again. Hysteresis keeps it from flickering at the edge.
     static bool theatre;
     float camera_distance = -1;
-    bool have_eye = g_vr_config.view_mode == 1 && player_eye(pos);
+    // Animation can briefly invalidate the player sample. Hold the last world
+    // position, still applying each eye's live orientation and translation.
+    static int lost;
+    static float last_pos[3];
+    const bool first = g_vr_config.view_mode == 1;
+    bool have_eye = first && player_eye(pos);
+    const bool fresh = have_eye;
+    if (fresh) {
+        memcpy(last_pos, pos, sizeof pos);
+        lost = 0;
+    } else if (first && g_rig.mode == 1 && lost < 6) {
+        memcpy(pos, last_pos, sizeof pos);
+        have_eye = true;
+        lost++;
+    } else {
+        if (!first) g_yaw_set = false;
+        g_head_offset_ok = false;
+    }
+    // Use the frame snapshot, not the most recent draw (possibly a reflection).
+    const float *scene = g_rig.have_game_view ? g_rig.game_view : NULL;
+#if !defined(__APPLE__)
+    float snapshot[12];
+    if (have_eye && game_camera_view(snapshot)) scene = snapshot;
+#endif
     {   // (scripted moves: the eye follows his animated head - LINK_HEAD_DETACH. Not while the sword is in your hand
         // (hle/vr_sword.c): his slashes lean his head, and the view stayed put while yours swing)
         extern uint64_t renderer_present_count(void);
         extern bool vr_sword_out(void);
         g_scripted = false;
-        if (have_eye && g_head_frame && g_head_frame + 2 >= renderer_present_count() + 1 && !vr_sword_out()) {
+        extern bool door_at(void);
+        if (fresh && g_head_frame && g_head_frame + 2 >= renderer_present_count() + 1 && !vr_sword_out()) {
             const float dx = g_head_world[0] - pos[0], dz = g_head_world[2] - pos[2], d = sqrtf(dx * dx + dz * dz);
             if (d < LINK_HEAD_ATTACHED) {
                 for (int i = 0; i < 3; i++)
                     g_head_offset[i] = g_head_offset_ok ? g_head_offset[i] + (pos[i] - g_head_world[i] - g_head_offset[i]) * 0.1f
                                                         : pos[i] - g_head_world[i];
                 g_head_offset_ok = true;
-            } else if (g_head_offset_ok) {  // (eased in between: no jump as the head moves off)
+            } else if (g_head_offset_ok && door_at()) {
+                // Only a door sequence needs skeletal translation. A running
+                // roll otherwise traces an arc around the animated head.
                 const float w = fminf(1.0f, (d - LINK_HEAD_ATTACHED) / (LINK_HEAD_DETACH - LINK_HEAD_ATTACHED));
                 g_scripted = w > 0.5f;
                 for (int i = 0; i < 3; i++) pos[i] += (g_head_world[i] + g_head_offset[i] - pos[i]) * w;
             }
         }
     }
-    if (have_eye && g_rig.have_game_view) {
-        const float *v = g_rig.game_view;
+    static int far_frames;
+    if (fresh && scene) {
+        const float *v = scene;
         float d2 = 0;
         for (int i = 0; i < 3; i++) {
             const float c = -(v[i] * v[3] + v[4 + i] * v[7] + v[8 + i] * v[11]);  // camera position = -R^T t
             d2 += (c - pos[i]) * (c - pos[i]);
         }
         camera_distance = sqrtf(d2);
-        static int far_frames;  // (a camera cut for a frame or two doesn't switch the view)
         far_frames = camera_distance > THEATRE_ENTER ? far_frames + 1 : 0;
         if (far_frames >= THEATRE_FRAMES) theatre = true;
         else if (camera_distance < THEATRE_LEAVE) theatre = false;
     }
-    if (!have_eye) theatre = false;
+    if (!have_eye) theatre = false, far_frames = 0;
     // The game's own camera, as theatre, while it shows what 1st person can't (runtime/hle/player.c); 1st person again
     // after:
     //  - the Beetle in flight: its camera follows it - until it is caught (SKYRECOMP_VR_BEETLE_FP=1 stays in 1st person);
@@ -330,22 +356,28 @@ void vr_rig_begin_frame(void) {
     }
     {   // (spawn settling, above)
         extern uint64_t renderer_present_count(void);
-        static bool had_eye;
+        static bool had_eye, settled;
         static int since, found;
-        if (have_eye && !had_eye) since = found = 0;
-        if (have_eye) {
+        if (have_eye && !had_eye) since = found = 0, settled = false;
+        if (have_eye && !settled) {
             found = g_body_at_eye + 1 >= renderer_present_count() + 1 && g_body_at_eye ? found + 1 : 0;
-            since++;
+            settled = ++since >= SETTLE_MAX || found >= SETTLE_FRAMES;
         }
         had_eye = have_eye;
-        g_settling = have_eye && g_vr_config.view_mode == 1 && found < SETTLE_FRAMES && since < SETTLE_MAX;
+        g_settling = have_eye && !settled;
     }
     if (have_eye && !theatre) {
-        // (entering 1st person: facing where the game camera looked, i.e. where you were already looking)
-        if (!g_yaw_set) { g_yaw = g_rig.have_game_view ? vr_rig_camera_yaw(g_rig.game_view) : 0.0f; g_yaw_set = true; }
-        static int follow = -1;  // (test) SKYRECOMP_VR_FP_FOLLOW_CAMERA=1: faces the game camera's yaw every frame
+        // Only seed the facing once. Animations and automatic theatre
+        // transitions have no authority over the headset's orientation.
+        if (!g_yaw_set && scene && hypotf(scene[8], scene[10]) > 0.01f) {
+            g_yaw = vr_rig_camera_yaw(scene);
+            g_yaw_set = true;
+        }
+#if !defined(__ANDROID__)
+        static int follow = -1;  // desktop diagnostic
         if (follow < 0) follow = getenv("SKYRECOMP_VR_FP_FOLLOW_CAMERA") != NULL;
-        if (follow && g_rig.have_game_view) g_yaw = vr_rig_camera_yaw(g_rig.game_view);
+        if (follow && scene) g_yaw = vr_rig_camera_yaw(scene);
+#endif
         memcpy(g_rig.link, pos, sizeof pos);
         mode = 1;
         static float last_eye_y;
@@ -360,7 +392,7 @@ void vr_rig_begin_frame(void) {
         if (swimming) g_swim_raise = SWIM_EYE_RAISE;
         else g_swim_raise += (0.0f - g_swim_raise) * 0.15f;
     }
-    if (mode != 1) { g_yaw_set = false; g_swim_raise = 0; g_water = false; }  // (re-entering 1st person faces Link's direction again)
+    if (mode != 1) { g_swim_raise = 0; g_water = false; }
     // SKYRECOMP_VR_CAM_TRACE=1: when the memory camera starts / stops matching the draws, and the rig mode changes
     static int trace = -1, last_seen = -1, last_mode = -1;
     if (trace < 0) trace = getenv("SKYRECOMP_VR_CAM_TRACE") != NULL;
@@ -486,7 +518,7 @@ static int g_sling_side = -1;
 static bool g_sling_rel_ok;
 static void beetle_measure(void);  // (the Beetle on his wrist: vr_rig_beetle_draw)
 static uint64_t g_hand_count_cur;  // (the hand draw's index count: which pose's mesh)
-static bool hand_block(const VrRigAnchor *a, const float reference[7], const float game[12], float out[12]);
+static bool hand_block(const VrRigAnchor *a, const float reference[7], const float game[12], float out[12], int side);
 static void update_controller_poses(const VrRigAnchor *a, const float reference[7]);
 static float g_hand_orig[12], g_hand_repl[12];
 static bool g_hand_blocks;
@@ -601,7 +633,7 @@ static bool eye_camera(const float mono[28], const float reference[7], const flo
         memcpy(g_hand_repl, hand_mono + 16, sizeof g_hand_repl);
         g_hand_blocks = true;
         mono = hand_mono;
-    } else if (g_hand_draw >= 0 && hand_block(&a, reference, game, hand_mono + 16)) {
+    } else if (g_hand_draw >= 0 && hand_block(&a, reference, game, hand_mono + 16, g_hand_draw)) {
         memcpy(hand_mono, mono, 16 * sizeof(float));
         memcpy(g_hand_orig, mono + 16, sizeof g_hand_orig);
         memcpy(g_hand_repl, hand_mono + 16, sizeof g_hand_repl);
@@ -1823,8 +1855,7 @@ int vr_rig_hand_side(const float *slot0, uint64_t size0, uint64_t count, uint64_
 
 // The view block a hand draw is lit and placed by: game camera x C K (its normals then turn with the controller;
 // the projection stays the eye's, as for every draw). False: leave the draw as the game places it.
-static bool hand_block(const VrRigAnchor *a, const float reference[7], const float game[12], float out[12]) {
-    const int side = g_hand_draw;
+static bool hand_block(const VrRigAnchor *a, const float reference[7], const float game[12], float out[12], int side) {
     // (during a scripted move at a door his hands stay where the game animates them: on the door's handle. Only at a
     // door: a big sword swing lunges his head that far from the eye point too, and the hands, the sword and the shield
     // went back to the game's swinging pose for its frames)
@@ -1922,6 +1953,86 @@ static bool hand_block(const VrRigAnchor *a, const float reference[7], const flo
     a_mul(game, ck, out);
     rig_debug_hand(side, RIG_HAND_PLACED, ck);
     return true;
+}
+
+// Keep the two eyes on a common shoulder line. Room-scale translation
+// moves both shoulders. Looking up or down doesn't lift the arms.
+static struct {
+    float reference[7], center[3], right[3];
+    bool valid;
+} g_shoulders;
+
+static void arm_shoulders(const VrRigAnchor *a, const float reference[7], const float l[7],
+                          const float r[7], const float forward[3]) {
+    float head[7], rel[9], offset[3];
+    memcpy(head, l, sizeof head);
+    for (int i = 4; i < 7; ++i) head[i] = (l[i] + r[i]) * 0.5f;
+    vr_rig_relative(reference, head, vr_rig_units_per_metre(), rel, offset);
+    m_vec(a->rotation, offset, g_shoulders.center);
+    float right[3] = {-forward[2], 0, forward[0]};
+    if (arm_dot(right, right) < 0.01f) {
+        right[0] = a->rotation[0];
+        right[2] = a->rotation[6];
+    }
+    if (!arm_unit(right)) return;
+    memcpy(g_shoulders.reference, reference, sizeof g_shoulders.reference);
+    memcpy(g_shoulders.right, right, sizeof right);
+    for (int i = 0; i < 3; ++i) g_shoulders.center[i] += a->origin[i];
+    g_shoulders.valid = true;
+}
+
+// Called only after the body classifier confirms a first-person draw.
+// Use the same wrist placement as the rigid hand, including a door grip.
+// Tracking loss on one side leaves that sleeve on the game's own joints.
+unsigned vr_rig_arm_draw(const void *src, uint64_t count, const float *bones, uint64_t bone_bytes,
+                         VrArmPalette *palette, const VrArmVertex **vertices) {
+    int part = vr_arm_part(count, bone_bytes / 48);
+    if (part < 0 || !src || !bones || !hands_on() || !g_shoulders.valid || g_held_on) return 0;
+    static struct {
+        uint64_t hash;
+        unsigned n;
+        VrArmVertex v[VR_ARM_VERTICES];
+    } cache[4];
+    uint64_t hash = mesh_hash((uintptr_t)src, count * sizeof(VrArmVertex));
+    if (!hash || hash != cache[part].hash) {
+        cache[part].n = vr_arm_filter(cache[part].v, VR_ARM_VERTICES, src, count, bone_bytes / 48);
+        cache[part].hash = hash;
+    }
+    if (!cache[part].n) return 0;
+    *vertices = cache[part].v;
+    VrRigAnchor a;
+    vr_rig_current_anchor(&a, g_rig.game_view);
+    const float identity[12] = {1,0,0,0, 0,1,0,0, 0,0,1,0};
+    for (int side = 0; side < 2; ++side) {
+        float hand[12], shoulder[3], out[3], up[12], low[12];
+        const float *right = g_shoulders.right;
+        for (int i = 0; i < 3; ++i) {
+            out[i] = (side ? 1 : -1) * right[i];
+            shoulder[i] = g_shoulders.center[i] + 21.f * out[i];
+        }
+        shoulder[0] -= 13 * right[2];
+        shoulder[1] -= 20;
+        shoulder[2] += 13 * right[0];
+        if (hand_block(&a, g_shoulders.reference, identity, hand, side) &&
+            vr_arm_solve(shoulder, out, hand, up, low)) {
+            // The shoulder seam is normally buried in the torso. Continue
+            // that end of the sleeve behind the near plane, keeping the
+            // solved elbow and wrist fixed even when looking straight down.
+            const float back[3] = {-right[2], 0, right[0]};
+            for (int i = 0; i < 3; ++i) {
+                float shift = 17 * back[i] + 9 * out[i] + (i == 1 ? 10 : 0);
+                up[4*i+3] += shift;
+                up[4*i] -= shift / VR_UPPER;
+            }
+            a_mul(g_rig.game_view, up, up);
+            a_mul(g_rig.game_view, low, low);
+            vr_arm_palette(palette, side, up, low);
+        } else {
+            const float *joint = bones + 12 * (2 + 2 * side);
+            vr_arm_palette(palette, side, joint, joint + 12);
+        }
+    }
+    return cache[part].n;
 }
 
 bool vr_rig_is_link_draw(const float *slot0, uint64_t size0, const float *bones, uint64_t bone_bytes,
@@ -2189,7 +2300,7 @@ bool vr_rig_cull_view(float view[12], float tangents[4]) {
 
 void vr_rig_update_cull(const float reference[7], const float eye0[7], const float fov0[4], const float eye1[7],
                         const float fov1[4]) {
-    (void)eye1;
+    g_shoulders.valid = false;
     if (!g_rig.have_game_view) return;
     const float tl = fminf(tanf(fov0[0]), tanf(fov1[0])), tr = fmaxf(tanf(fov0[1]), tanf(fov1[1]));
     const float tu = fmaxf(tanf(fov0[2]), tanf(fov1[2])), td = fminf(tanf(fov0[3]), tanf(fov1[3]));
@@ -2200,6 +2311,7 @@ void vr_rig_update_cull(const float reference[7], const float eye0[7], const flo
     vr_rig_relative(reference, eye0, 1.0f, rel, off);
     m_mul(a.rotation, rel, rw);
     m_vec(rw, (const float[3]){0, 0, -1}, f);
+    if (g_rig.mode == 1) arm_shoulders(&a, reference, eye0, eye1, f);
     const float c[3] = {-g_rig.game_view[8], -g_rig.game_view[9], -g_rig.game_view[10]};
     const float yaw_signed = remainderf(atan2f(f[0], f[2]) - atan2f(c[0], c[2]), 2.0f * (float)M_PI);
     const float yaw_off = fabsf(yaw_signed);

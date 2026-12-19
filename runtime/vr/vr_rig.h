@@ -3,7 +3,7 @@
 //   3rd person            the anchor is the game's own camera; the head moves relative to it. Level horizon keeps
 //                         its yaw and position but drops its pitch and roll; camera offsets move it up / back.
 //   1st person (Quest)    the anchor is Link's eye point (runtime/hle/player.c), facing where the game camera looked
-//                         on entry (not turned by Link turning); falls back to 3rd person
+//                         on entry. Automatic third-person shots preserve that heading. Falls back to 3rd person
 //                         while Link's eye point is unknown (title, loading)
 // Both: the head pose is taken relative to the reference (the head when tracking started or was recentred, yaw
 // only), scaled by g_vr_config.world_scale game units per metre.
@@ -27,7 +27,7 @@ bool vr_rig_eye_camera(const float mono[28], const float reference[7], const flo
                        float out[28]);
 bool vr_rig_eye_camera_direct(const float mono[28], const float reference[7], const float eye[7], const float fov[4],
                               float out[28]);
-// 1st person: true for a skinned draw of Link himself (hidden, as in the game's own 1st-person view). slot0: the
+// 1st person: identify Link for body filtering. Supported arm triangles are retained separately. slot0: the
 // draw's vertex slot 0 (the scene projection, size0 bytes); bones: its bone matrices (3x4 row-major each, already in
 // game-camera space), bone_bytes long. vb/count identify the immutable mesh: once a large player-skeleton draw is
 // confirmed as Link, that identity remains Link through animations that move every bone away from the eye. Small
@@ -55,7 +55,7 @@ bool vr_rig_controller_pose(int side, float c[12]);
 // Once per stereo frame: both eyes (pose, fov) -> the field of view the game culls with (vr_rig_cull_fov).
 void vr_rig_update_cull(const float reference[7], const float eye0[7], const float fov0[4], const float eye1[7],
                         const float fov1[4]);
-void vr_rig_recenter(void);   // the next frame re-anchors (1st person: facing Link's direction again)
+void vr_rig_recenter(void);   // reseed first-person facing from the next valid scene camera
 void vr_rig_toggle_view(void);  // 1st <-> 3rd person (F6, the menu)
 float vr_rig_units_per_metre(void);
 
@@ -67,7 +67,7 @@ bool vr_rig_cull_fov(float *fovy_radians, float *aspect);
 bool vr_rig_cull_view(float view[12], float tangents[4]);
 bool vr_rig_cull_trusted(void);  // the cull view is built on the real game camera (false: title, file select)
 float vr_rig_view_yaw(void);  // the eyes' yaw from the game camera's (radians; 0 without the real game camera)
-// 1st person: geometry nearer than this many game units is clipped (VR Options > Near Clip; default 15).
+// 1st person: geometry nearer than this many game units is clipped (VR Options > Near Clip, default 5 on Quest and 15 on desktop).
 void vr_rig_set_near_clip(float units);
 
 // ---- the math (tests: tools/test_vr_rig.c)

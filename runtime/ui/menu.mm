@@ -955,10 +955,9 @@ static void tab_vr_options(void) {
     changed |= opt_slider("Camera Height", &g_vr_config.camera_height_offset, -50.0f, 50.0f, 5.0f, 0.0f, "%+g",
                           "Raises or lowers your viewpoint, in game units (about a centimetre each). In 1st person this "
                           "adjusts Link's eye height.");
-    changed |= opt_slider("Near Clip", &g_settings.vr_near_clip, 5.0f, 40.0f, 1.0f, 15.0f, "%g",
-                          "1st person: how close to your eyes geometry is still drawn, in game units (about a "
-                          "centimetre each). Higher hides Link's own head and hair from inside; lower lets you lean "
-                          "closer to walls and objects before they cut away. Changes apply live.");
+    changed |= opt_slider("Near Clip", &g_settings.vr_near_clip, 5.0f, 40.0f, 1.0f, VR_DEFAULT_NEAR_CLIP, "%g",
+                          "First-person clipping distance in game units (about a centimetre each). "
+                          "Lower it to keep sleeves visible up close. Raise it if hair gets in the way.");
     changed |= opt_slider("Camera Distance", &g_vr_config.camera_distance_offset, -100.0f, 100.0f, 10.0f, 0.0f, "%+g",
                           "3rd person: moves your viewpoint further behind the game camera (positive) or closer.");
     if (vr_running() && opt_button("Recenter View",

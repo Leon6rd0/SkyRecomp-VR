@@ -137,6 +137,14 @@ its depth rows and Y sign stay the game's. Guest memory always keeps the game's 
 
 Head rotation goes through the camera only. The game itself still aims with its own camera.
 
+On Quest the first-person anchor takes a world heading on entry. Both
+eyes use the tracked rotation relative to the OpenXR reference. A roll,
+a sword swing or an automatic return from a distant shot keeps that
+heading. Recenter and manual view changes can set a new heading. Stick
+turning still rotates the reference. If a player sample is missing, the
+last position can be held for up to six frames while tracking continues.
+A door sequence can still use the head joint for translation.
+
 ### Culling (`runtime/hle/vr_cull.c`)
 
 The game culls its objects (characters, doors, flags, grass, birds, effects) against its camera's 60-degree frustum;
@@ -166,7 +174,7 @@ while some draw's view equals it (this frame or the last); otherwise, and for mi
 that is a plain camera falls back to its own view. Without this, 1st person showed chunks shifted by their origin
 (a bright sky panel, a floating strip of grass) and 3rd person drew Link upside down in the air.
 
-In 1st person Link's own draws are filtered (`vr_rig_is_link_draw`): a large player-skeleton draw (26 matrices or
+In 1st person Link's own draws are filtered (`vr_rig_is_link_draw`): a large player-skeleton draw (100 matrices or
 more) with a bone within 110 units of his eye confirms that mesh as Link; its sampled vertex-data identity then stays
 hidden through animations that move the bones away. Small palettes are held items and rigid draws can be equipment
 or effects, so neither is hidden by proximity. The near plane clips remaining head intersections; his shadow stays.
@@ -192,8 +200,34 @@ The knight's rescue gives the same height numbers, but Link isn't drawn there. F
 game's eye point stays at the surface.
 `SKYRECOMP_PLAYER_SNAP=<file>` records Link's actor and the player globals every 30 frames for this kind of search.
 
-1st person moves the near plane to 15 units (`SKYRECOMP_VR_NEAR`) so Link's own head is clipped. Checked in Skyloft
-against near = 1: only the head pieces differ (no fog, depth-of-field or depth-fighting change).
+First person uses a near plane of 5 units on Quest and 15 on desktop.
+An existing `vr_near_clip` setting takes precedence over the default.
+Lower **Near Clip** in VR Options if a nearby sleeve is cut off.
+`SKYRECOMP_VR_NEAR` overrides this setting for diagnostics.
+
+### First-person arms
+
+For a recognized player mesh, the Vulkan renderer keeps triangles
+belonging to a single arm. The civilian shirt and the knight outfit use
+different material splits. The rest of the body stays hidden. The
+original textures, colour and UVs stay with each arm. Other characters,
+third person and shadow passes keep their original draws.
+
+`runtime/vr/vr_arms.h` converts rigid and weighted vertices to a common
+shoulder frame and blends the upper arm and forearm around the elbow.
+The midpoint between the eyes sets the shoulder position for both eyes.
+Each wrist uses the same transform as the corresponding hand, including
+the handle pose at a door. If tracking expires, that arm uses the game's
+joint matrices. Unsupported mesh layouts retain the hands-only fallback.
+
+To run the synthetic tests from the project root on Linux, use
+
+```sh
+clang -std=c11 -O2 -Iruntime/vr tools/test_vr_arms.c -lm -o /tmp/test_arms
+/tmp/test_arms
+clang -std=c11 -O2 -Iruntime -Iruntime/vr tools/test_vr_rig.c runtime/vr/vr_rig.c -lm -o /tmp/test_rig
+/tmp/test_rig
+```
 
 ### The sword and shield in his hands (`runtime/vr/vr_rig.c`, `vr_rig_held_draw`)
 
@@ -217,7 +251,7 @@ with `SKYRECOMP_VR_HAND_LOG=1`:
 
 - **The hand moves fast:** in a swing it moves further than 25 units in a frame, so the held hand keeps the item
   within 70 units (`HELD_KEEP`).
-- **The game draws no hand:** mid-swing, the swinging arm is part of his body, which is hidden in first person.
+- **The game draws no hand:** mid-swing, the game can omit a separate hand mesh.
 - **The hand is drawn far away:** raising or bashing with the shield draws his left hand 80 to 160 units from it.
 - **Letting go:** only within 30 units of his eye point with no hand drawn, or 45 with the hand drawn far. The
   sheathed hilt sits 21 to 24 units from it.
@@ -495,5 +529,4 @@ and event list group the work under those names.
   show its loading environment.
 - GPU work doubles. Lower the internal resolution if the headset reprojects.
 - 1st person: the view faces where the game camera looked on entry and doesn't turn with Link (no snap turns without
-  VR controllers; turn your head, or use Recenter View). Link's rigid pieces (hands, hat, sword hilt) stay visible;
-  only his skinned body is hidden.
+  VR controllers; turn your head, or use Recenter View). His hands, supported sleeves and held equipment remain visible.
