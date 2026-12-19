@@ -17,6 +17,7 @@
 #include "../frame_rate.h"
 #include "../vr/vr.h"
 #include "../vr/vr_settings.h"
+#include "motion.h"
 #include "motion_calibration.h"
 
 enum { STYLE_FULLKEY = 1u << 0, STYLE_JOY_DUAL = 1u << 2 };  // NpadStyleTag bits
@@ -353,8 +354,12 @@ static void motion_sample(uint8_t device, SensorState *s) {
     extern bool menu_input_captured(void);
     if (menu_input_captured()) {
         if (!have_last[device]) return;
+        // Hold the orientation and accumulated angle only. Replaying a pre-menu thrust or shield
+        // impact every frame can keep triggering the game's gesture recognizer.
         v = last[device];
         memset(v.gyro, 0, sizeof v.gyro);
+        for (int i = 0; i < 3; ++i) v.accel[i] = -v.direction[3 * i + 2];
+        v.delta_ns = 0;  // keep this frame's period
     } else {
         if (!vr_joycon_sensor(device, &v)) return;
         last[device] = v, have_last[device] = true;
@@ -428,14 +433,7 @@ HLE_FUNC("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19Si
 HLE_FUNC("_ZNK2nn3hid18SixAxisSensorState13GetQuaternionEPNS_4util4neon12Vector4fTypeE", hid_sixaxis_quat) {
     const SensorState *s = (const SensorState *)(uintptr_t)c->x[0];
     float *q = (float *)(uintptr_t)c->x[1];
-    if (q) {
-        const float *m = s->direction;
-        const float w = sqrtf(fmaxf(0.0f, 1.0f + m[0] + m[4] + m[8])) * 0.5f;
-        const float k = w > 1e-4f ? 0.25f / w : 0.0f;
-        q[0] = (m[5] - m[7]) * k;
-        q[1] = (m[6] - m[2]) * k;
-        q[2] = (m[1] - m[3]) * k;
-        q[3] = w > 1e-4f ? w : 1.0f;
-    }
+    // Near a half-turn w vanishes. Recover from the dominant diagonal in that case.
+    if (q) motion_q_from_dir(s->direction, q);
     c->x[0] = 0;
 }

@@ -163,8 +163,51 @@ static void test_tracked_arms(const float ref[7]) {
         mesh[i].p[0] = 14+i;
     }
     step(0,0,400);
+    for (int i = 0; i < 300 && vr_rig_settling(); ++i) step(0,0,400);
+    CHECK(!vr_rig_settling());
     vr_rig_set_grips(false, NULL, true, grip);
     vr_rig_update_cull(ref, l, fov, r, fov);
+    // The stub ignores final projection but still runs the eye-camera
+    // path that makes physical controller poses available to the game.
+    float mono[28] = {0}, out[28], o[3], d[3], tip[3] = {4,0,0};
+    memcpy(mono+16, g_rig.game_view, 12*sizeof(float));
+    VrBladeSample blade = {0};
+    uint64_t ns = 1000000000;
+    vr_rig_set_aim(true, grip);
+    vr_rig_set_blade(100, ns, true, tip);
+    vr_rig_eye_camera(mono, ref, l, fov, out);
+    CHECK(vr_rig_controller_aim(o, d));
+    CHECK(vr_rig_blade_sample(ns, &blade) && blade.measured && near(blade.velocity[0], 4, .001f));
+    // A fresh pose in the same present must move the aim ray even
+    // when the camera and frame number are identical.
+    const float ox = o[0];
+    grip[4] += .1f;
+    vr_rig_set_aim(true, grip);
+    vr_rig_eye_camera(mono, ref, l, fov, out);
+    CHECK(vr_rig_controller_aim(o, d) && near(o[0]-ox, 10, .001f));
+    grip[4] -= .1f;
+    unsigned epoch = blade.epoch;
+    vr_rig_set_aim(false, NULL);
+    CHECK(!vr_rig_controller_aim(o, d));
+    vr_rig_set_blade(100, ns+90000000, true, tip);
+    vr_rig_eye_camera(mono, ref, l, fov, out);
+    CHECK(!vr_rig_blade_sample(ns+110000000, &blade)); // duplicate time cannot renew a strike
+    vr_rig_set_blade(101, ++ns, false, NULL);
+    vr_rig_set_grips(false, NULL, false, NULL);
+    vr_rig_eye_camera(mono, ref, l, fov, out);
+    CHECK(!vr_rig_blade_sample(ns, &blade));
+    CHECK(vr_rig_controller_pose(1, out));  // cosmetic hand still present
+    vr_rig_set_grips(false, NULL, true, grip);
+    vr_rig_set_blade(102, ++ns, true, NULL);
+    vr_rig_eye_camera(mono, ref, l, fov, out);
+    CHECK(vr_rig_blade_sample(ns, &blade) && blade.epoch != epoch && !blade.measured);
+    float head[7] = {0};
+    axis_angle(head, 0,1,0,90);
+    vr_rig_set_blade(103, ++ns, true, tip);
+    vr_rig_eye_camera(mono, ref, head, fov, out);
+    CHECK(vr_rig_blade_sample(ns, &blade) && near(blade.velocity[2], 4, .001f));
+    vr_rig_recenter();
+    CHECK(!vr_rig_blade_sample(ns, &blade));
     bones[3*12+3] = 7;
     CHECK(vr_rig_arm_draw(mesh,3162,bones,sizeof bones,&p,&v) == 6);
     // Untracked left side uses the game joint. The tracked right wrist

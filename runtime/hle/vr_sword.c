@@ -15,10 +15,10 @@
 // list (main+0xfd3ddc on manager +0x6068) - which it does only during its own slash. So when the blade in your hand moves
 // fast and the game isn't slashing, the hook does it itself, every update until the blade slows down: the swing starts
 // like the game's own (main+0xa6d158: the attack's direction, damage and radius, its hits on targets reset), and each
-// update registers the three colliders. The direction is the blade's own path across your view, one of the game's eight
+// update registers the three colliders. The direction is the blade's initial velocity across your view, one of the game's eight
 // (a bit in +0x0c of each collider and Link +0x41e, 0x1 down, then counter-clockwise: 0x2 down-right, 0x4 right ...
-// 0x80 down-left; with an angle in +0x0e, 0 = up, 0x4000 = left), so guarding enemies see the swing you made - in the
-// game's own slashes too. Found headset-free: a slash's collider dumped update by update (the direction and angle
+// 0x80 down-left; with an angle in +0x0e, 0 = up, 0x4000 = left), so guarding enemies see the swing you made.
+// Native attacks keep their own direction and take priority. Found headset-free: a slash's collider dumped update by update (the direction and angle
 // written at its start, the radius 20 -> 45, the swept vector), the registration read off Link's slash code, and a
 // collider armed by hand outside a slash processed by the manager only once it is Set (its bounds follow it).
 //
@@ -41,9 +41,8 @@
 
 #include "../hle.h"
 #include "../vr/vr_rig.h"
+#include "../vr/vr_combat.h"
 #include "../vr/vr_settings.h"
-
-float vr_rig_units_per_metre(void);
 
 #define PLAYER_UPDATE (MAIN_BASE + 0xab7cf4)
 #define PLAYER_ACTOR_REF (MAIN_BASE + 0x18299d0)
@@ -59,7 +58,6 @@ float vr_rig_units_per_metre(void);
 // the game not paused, and the sword in your hand this many updates. (Allowed from the start, one fired while the game
 // was still spawning him - a slash started on him then: the hands were learned the wrong way round, the HUD yellow.)
 #define FREE_READY_UPDATES 60
-#define SWING_SPEED 2.0f  // the controller's blade tip faster than this (m/s): its hits are on
 // The sword's three attack colliders (capsules, 0x1f0 apart from Link +0x12c8): what a slash actually hits with. Each
 // holds its capsule's two ends in the world at +0x178 and +0x184 (radius ~45): the first from the blade's base to a point
 // REACH out along it, the second from last update's end point to this one's, the third from the base to last update's
@@ -81,13 +79,6 @@ float vr_rig_units_per_metre(void);
 #define CC_AT_COUNT 0x5a08                  // u16; the attack list's pointers from +0x8 (at most 0x200)
 #define SWORD_ATTACK_START (MAIN_BASE + 0xa6d158)  // (Link, 0, direction; s0 60, s1 45: the game's slash)
 #define LINK_ATTACK_DIR 0x41e               // u16, the attack's direction bit (also each collider +0x0c; angle +0x0e)
-// A swing of its own starts when the blade tip moves faster than VR Options > Swing Speed to Hit ([VR]
-// sword_swing_speed, m/s), measured from the controller's own motion in the room (vr_input.c: walking and turning
-// don't count), and ends after FREE_END_UPDATES updates below FREE_END of that.
-#define FREE_END 0.6f
-#define FREE_END_UPDATES 3
-#define DIR_HISTORY 3     // updates of the tip's path its direction is read from
-
 extern bool vr_running(void);
 extern uint64_t renderer_present_count(void);
 
@@ -111,23 +102,6 @@ static bool sword_drawn(const float *line, const float *e) {
         if (++count >= (drawn ? 10 : 3)) drawn = want, count = 0;
     } else count = 0;
     return drawn;
-}
-
-// The tip's path (world) across the view: the game's direction bit and angle; false while it barely crosses the view
-// (a thrust, or too short to tell).
-static bool swing_direction(const float d[3], uint16_t *bit, uint16_t *angle) {
-    float view[12], t[4];
-    if (!vr_rig_cull_view(view, t)) return false;
-    float r = 0, u = 0, nr = 0, nu = 0;
-    for (int i = 0; i < 3; i++) r += d[i] * view[i], u += d[i] * view[4 + i], nr += view[i] * view[i], nu += view[4 + i] * view[4 + i];
-    if (nr <= 0 || nu <= 0) return false;
-    r /= sqrtf(nr), u /= sqrtf(nu);
-    const float across = sqrtf(r * r + u * u), len = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    if (across < 0.5f * len || across < 4.0f) return false;
-    const int k = ((int)lroundf(atan2f(-r, u) / (float)(M_PI / 4)) % 8 + 8) % 8;  // (0 up, counter-clockwise)
-    *bit = (uint16_t)(1u << ((k + 4) & 7));
-    *angle = (uint16_t)(k * 0x2000);
-    return true;
 }
 
 static void set_direction(uint64_t pl, uint16_t bit, uint16_t angle) {
@@ -197,7 +171,18 @@ static void player_update_hook(Cpu *c) {
     extern bool player_eye(float eye[3]), vr_player_eye_cached(float eye[3]);
     float eye[3];
     const bool live_eye = player_eye(eye);
-    if (!live_eye && !vr_player_eye_cached(eye)) return;
+    static bool have_last;
+    static int ready_updates;
+    static unsigned epoch;
+    static uint64_t last_ns;
+    static VrSwing swing;
+    if (!live_eye && !vr_player_eye_cached(eye)) {
+        have_last = false;
+        ready_updates = 0;
+        atomic_store(&g_spatial, false);
+        atomic_store(&g_out, false);
+        return;
+    }
     static int said;
     if (!said++) LOG("[sword] Link's update in play (called with %llx)\n", (unsigned long long)pl);
     float *line = (float *)(uintptr_t)(pl + SWORD_LINE);  // tip, base, last tip, last base
@@ -209,18 +194,25 @@ static void player_update_hook(Cpu *c) {
         return;
     }
     static float last[6], last_end[3];
-    static bool have_last;
-    float grip[12];
-    const bool on = g_vr_config.sword_hitbox && g_vr_config.view_mode == 1 && vr_running() && sword_drawn(line, eye) &&
-                    vr_rig_controller_pose(1, grip);
+    extern bool vr_game_paused(void), menu_input_captured(void);
+    const bool drawn = g_vr_config.view_mode == 1 && vr_running() && sword_drawn(line, eye);
+    atomic_store(&g_out, drawn);
+    // Keep the original spawn guard, but don't make a tracked hand wait a
+    // second after every brief occlusion. A new epoch starts at rest.
+    if (!drawn || !live_eye || vr_rig_settling()) ready_updates = 0;
+    else if (ready_updates < FREE_READY_UPDATES) ready_updates++;
+    VrBladeSample sample;
+    const bool on = drawn && live_eye && g_vr_config.sword_hitbox && !vr_game_paused() &&
+                    !menu_input_captured() && vr_rig_blade_sample(SDL_GetTicksNS(), &sample);
     atomic_store(&g_spatial, on && g_vr_config.sword_swing_hits);
-    atomic_store(&g_out, on);
-    static int ready_updates;  // (FREE_READY_UPDATES)
-    {
-        extern bool vr_rig_settling(void), vr_game_paused(void);
-        ready_updates = on && live_eye && !vr_rig_settling() && !vr_game_paused() ? ready_updates + 1 : 0;
-    }
     if (!on) { have_last = false; return; }
+    if (!have_last || sample.epoch != epoch || sample.ns < last_ns || sample.ns - last_ns > VR_MOTION_GAP) {
+        swing = (VrSwing){0};
+        have_last = false;
+    }
+    last_ns = sample.ns;
+    epoch = sample.epoch;
+    const float *grip = sample.grip;
     float blade[6];  // tip, base: along the grip's -z
     for (int i = 0; i < 3; i++) {
         blade[i] = grip[i * 4 + 3] - grip[i * 4 + 2] * TIP_AT;
@@ -255,64 +247,20 @@ static void player_update_hook(Cpu *c) {
     // The game's own slashes come from its motion controls: while the sword is out the right Joy-Con's turn the game
     // reads is the blade's turn in space (g_spatial; runtime/nvn/vulkan/JoyConTranslator.cpp), the arm's swing
     // included, rather than the wrist's. Swings of their own (below) hit without one.
-    float speed;
-    {
-        static uint64_t last_ns;
-        const uint64_t now_ns = SDL_GetTicksNS();
-        const float dt = last_ns && now_ns > last_ns ? (float)(now_ns - last_ns) * 1e-9f : 0.0f;
-        last_ns = now_ns;
-        const float dx = blade[0] - last[0], dy = blade[1] - last[1], dz = blade[2] - last[2];
-        speed = dt > 0 && dt < 0.25f ? sqrtf(dx * dx + dy * dy + dz * dz) / dt / vr_rig_units_per_metre() : 0.0f;
-        static int log = -1;
-        static uint64_t logged, fast, frames;
-        if (log < 0) log = getenv("SKYRECOMP_SWORD_LOG") != NULL;
-        frames++, fast += speed > SWING_SPEED;
-        if (log && renderer_present_count() >= logged + 120) {
-            logged = renderer_present_count();
-            LOG("[sword] blade tip %.2f m/s now; faster than %.1f m/s in %llu of %llu updates\n", speed, SWING_SPEED,
-                (unsigned long long)fast, (unsigned long long)frames);
-            fast = frames = 0;
+    const bool enabled = sample.measured && ready_updates >= FREE_READY_UPDATES && g_vr_config.sword_free_swings;
+    const bool native = enabled && game_registered(pl);
+    const VrSwingAction action = vr_swing_step(&swing, sample.ns, sample.velocity,
+                                                g_vr_config.sword_swing_speed, enabled, native);
+    if (action != VR_IDLE) {
+        if (action == VR_START) {
+            free_swing_start(c, pl, swing.stroke.bit);
+            static int trace = -1;
+            if (trace < 0) trace = getenv("SKYRECOMP_SWORD_LOG") != NULL;
+            if (trace) LOG("[sword] physical slash %.1f m/s, direction %#x (angle %#06x)\n",
+                           sqrtf(vr_speed2(sample.velocity)), swing.stroke.bit, swing.stroke.angle);
         }
-    }
-    {   // the swing's direction, and swings of their own (see the top)
-        static float path[DIR_HISTORY + 1][3];  // (the tip, the last few updates; path[0] now)
-        static int have_path;
-        if (!have_last) have_path = 0;
-        memmove(path[1], path[0], sizeof path - sizeof path[0]);
-        for (int i = 0; i < 3; i++) path[0][i] = blade[i] - eye[i];  // (from his eye point: walking doesn't count)
-        if (have_path <= DIR_HISTORY) have_path++;
-        uint16_t bit = 0, angle = 0;
-        bool dir = false;
-        if (have_path > DIR_HISTORY) {
-            const float d[3] = {path[0][0] - path[DIR_HISTORY][0], path[0][1] - path[DIR_HISTORY][1],
-                                path[0][2] - path[DIR_HISTORY][2]};
-            dir = swing_direction(d, &bit, &angle);
-        }
-        static bool swinging;
-        static int slow;
-        static uint64_t swings, logged_swings;
-        const bool game = game_registered(pl);
-        extern bool vr_input_blade_speed(float *mps);
-        float hand = 0;
-        const bool measured = vr_input_blade_speed(&hand);
-        const float start = g_vr_config.sword_swing_speed, end = FREE_END * start;
-        if (!g_vr_config.sword_free_swings || !have_last || !measured || ready_updates < FREE_READY_UPDATES) swinging = false;
-        else if (!swinging && hand > start && !game) {
-            swinging = true, slow = 0, swings++;
-            free_swing_start(c, pl, dir ? bit : *(const uint16_t *)(uintptr_t)(pl + LINK_ATTACK_DIR));
-        } else if (swinging) {
-            slow = hand < end ? slow + 1 : 0;
-            if (slow >= FREE_END_UPDATES) swinging = false;
-        }
-        if ((swinging || game) && dir && measured && hand > end && ready_updates >= FREE_READY_UPDATES) set_direction(pl, bit, angle);  // (the game's own too)
-        if (swinging && !game) free_swing_register(c, pl);
-        static int log = -1;
-        if (log < 0) log = getenv("SKYRECOMP_SWORD_LOG") != NULL;
-        if (log && swings != logged_swings && dir) {
-            logged_swings = swings;
-            LOG("[sword] a swing of its own (%llu): %.1f m/s, direction %#x (angle %#06x)%s\n", (unsigned long long)swings,
-                hand, bit, angle, game ? "; the game slashing too" : "");
-        }
+        set_direction(pl, swing.stroke.bit, swing.stroke.angle);
+        free_swing_register(c, pl);
     }
     memcpy(last, blade, sizeof last);
     have_last = true;

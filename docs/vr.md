@@ -53,8 +53,17 @@ pair: buttons, sticks and motion (runtime/vr/vr_input.c bindings for Index, Touc
 controller; runtime/hle/motion.c the motion sensors). In 1st person: Link's hands, sword, shield and Slingshot on the
 controllers, the sword's hits from the blade in your hand, aimed items and the Slingshot pointed with the right
 controller (with a 3D marker where the seed lands), and Link's own body hidden. Not here yet: the Bow in the hands,
-the menu pointer, teleport and rumble. With VR on the game always uses the Joy-Con pair (motion controls); a gamepad's
+teleport and combat rumble. With VR on the game always uses the Joy-Con pair (motion controls). A gamepad's
 buttons still work alongside.
+
+On Quest the right stick provides D-pad up/down even in automatic third-person shots. For the other directions
+press the left stick first, then deflect the right stick sideways within 0.6 s. Clicking the right stick during that
+window sends the game's Y button. Release both before the next action. A lone right click sends X. A lone left
+click still goes to the game on release, and holding it opens settings. The door gesture claims only the grip that
+caught a handle, until released. See the [Quest campaign test plan (Chinese)](quest-campaign-qa.md).
+
+On Quest, the renderer tests verified rigid batches against each patched eye camera before descriptor allocation
+and vertex upload. See [Quest performance measurements](quest-performance.md) and the limits on occlusion.
 
 **VR Resolution** in VR Options controls the game's render resolution relative to OpenXR's recommended per-eye size.
 `1.0x` renders at the recommendation; values above it supersample for a sharper image at a substantial GPU cost.
@@ -316,8 +325,8 @@ test) leave it whole through three slashes.
 
 Link's update (main+0xab7cf4) is called through his vtable, so it is wrapped with `hle_override`; after it runs, the
 line and the three capsules are replaced by the blade held by the right controller - along the grip's -z
-(`vr_rig_controller_pose`: the grip in the game world from the eyes' own anchor, updated by every eye camera drawn
-with the real game camera), the game's own reach along it - this update's and the last one's. In its own slashes the game decides
+(`vr_rig_blade_sample`, from the same anchor as the eyes), using the game's own reach. Physical contact requires
+live tracking. Cosmetic pose retention cannot prolong a hit. In its own slashes the game decides
 when Link swings (its motion controls); where the blade is when it does, and what it hits, is the player's hand,
 Z-targeting or not. **Slashes From the Blade's Path** (`sword_swing_hits`) also makes the right Joy-Con's turn the game
 reads the blade's motion in space rather than the wrist's (JoyConTranslator).
@@ -338,19 +347,24 @@ The colliders only hit while Link's update hands them to the collision manager (
 main+0x2c24548) for the frame - Set (main+0xfd5f7c: into its attack list, count u16 at +0x5a08, pointers from +0x8, if
 bit 0 of the collider's first word is set) and its priority list (main+0xfd3ddc on manager +0x6068) - which it does
 only in its own slash; the collider objects start 0x40 before +0x12c8 (their vtables). Setting the bit without Set
-changed nothing; armed by hand and Set, a collider outside a slash is processed (its bounds follow it). So when the blade
-tip moves faster than the setting - from the controller's own velocity in the room, v + w x r with r the blade, 0.8 m
-along the aim pose's -z (`vr_input_blade_speed`), so walking and turning don't count - and the game isn't slashing (its
-colliders aren't in the attack list after its update), the hook starts a swing the game's way (main+0xa6d158: Link,
-0, the direction; s0 60, s1 45 - the direction, damage and radius 20 -> 45, each target's hit reset) and registers the
-three colliders every update until the tip has stayed below 60% of the setting for 3 updates. Only once play has
-settled: Link's own eye point, the 1st-person view placed, the game not paused, the sword in hand 60 updates (allowed
-from the start, one fired while he was still spawning: the hands were learned the wrong way round, the HUD yellow).
+changed nothing; armed by hand and Set, a collider outside a slash is processed (its bounds follow it).
+
+The hook measures tip velocity in tracking space as v + ω × r, with r extending 0.8 m along grip -Z. It projects
+this into eye axes before choosing a sector. Virtual movement and camera rotation contribute no velocity.
+A free slash needs at least 60% of the speed across the view. An axial stab or a native attack consumes the same
+opportunity, so pulling back or a native attack ending cannot start an extra slash. The game retains its own attack
+directions. On a free slash the hook calls the original attack start once, then registers the colliders until the
+tip slows below 60% of the threshold, reverses or leaves the initial and neighbouring sectors. Rearming requires
+40 ms below that speed. The 60-update guard for spawning with a drawn sword remains in place.
+
+Pauses, menu capture, tracking loss, snap turns, recentering and switching views break the previous sweep.
+The same display time cannot renew a sample. A sample expires after 100 ms even if presentation stalls.
+Skyward Strike alignment requires a drawn, raised sword held still for 120 ms. A moving blade releases the
+assist immediately. The game controls the charge itself.
 
 The direction is one of the game's eight: a bit in each collider's +0x0c and Link +0x41e (u16; 0x1 down, then
 counter-clockwise - 0x2 down-right, 0x4 right, 0x8 up-right, 0x10 up, 0x20 up-left, 0x40 left, 0x80 down-left) with an
-angle in +0x0e (0 up, 0x4000 left, 0x8000 down, 0xc000 right). It is read from the tip's path over 3 updates across the
-eyes' view (relative to Link's eye point, so walking doesn't skew it), and written in the game's own slashes too. Found
+angle in +0x0e (0 up, 0x4000 left, 0x8000 down, 0xc000 right). The initial sector stays fixed during the free slash. Found
 from a slash's collider dumped update by update, its start (the callers of main+0xa6d158) and the vector it sweeps.
 
 The white trail is drawn from the sword line's structure - a history of points further in (+0x90, +0x144..+0x168,

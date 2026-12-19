@@ -42,6 +42,7 @@
 #define SEED_AHEAD_OF_EYE 22.0f
 
 bool vr_running(void);
+bool vr_game_paused(void);
 bool vr_rig_controller_aim(float o[3], float d[3]);
 bool player_eye(float eye[3]);
 extern uint64_t renderer_present_count(void);
@@ -95,16 +96,23 @@ static void follow_flight(uint64_t a) {
 // direction from Link's eye point instead. False: leave the game's shot alone.
 #define FROM_HAND_AHEAD 5.0f
 static bool launch_ray(float o[3], float d[3]) {
+    // Only center the game pointer and predict a ballistic path if we can actually redirect the seed.
+    if (!g_actor_execute) return false;
     if (g_test_on) {
         memcpy(d, g_test_dir, sizeof g_test_dir);
         float eye[3];
         if (!player_eye(eye)) return false;
         for (int k = 0; k < 3; k++) o[k] = eye[k] + d[k] * SEED_AHEAD_OF_EYE;
         o[1] -= SEED_BELOW_EYE;
-        return true;
+    } else {
+        if (!g_vr_hud_config.aim_with_controller || !vr_running() || vr_game_paused() || !vr_rig_controller_aim(o, d))
+            return false;
+        for (int k = 0; k < 3; k++) o[k] += d[k] * FROM_HAND_AHEAD;
     }
-    if (!(g_vr_hud_config.aim_with_controller && vr_running() && vr_rig_controller_aim(o, d))) return false;
-    for (int k = 0; k < 3; k++) o[k] += d[k] * FROM_HAND_AHEAD;
+    // A tracked ray has a unit direction. Never write a broken pose into the game's actor.
+    const float norm2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    if (!(fabsf(norm2 - 1.0f) < 0.01f)) return false;
+    for (int k = 0; k < 3; k++) if (!isfinite(o[k])) return false;
     return true;
 }
 static bool launch_dir(float d[3]) { float o[3]; return launch_ray(o, d); }
@@ -135,7 +143,7 @@ static void actor_execute_hook(Cpu *c) {
     static uint64_t aimed_at;  // (the seed last turned and its launch point: each shot once - the actor is reused)
     static float aimed_origin[3];
     if (aimed_at == a && !memcmp(aimed_origin, o, sizeof aimed_origin)) { follow_flight(a); return; }
-    if (!(speed > 1) || step > speed) return;  // (not flying, or past its first step: not this shot's launch)
+    if (!isfinite(speed) || !(speed > 1 && step <= speed)) return;  // (not flying, or past its first step: not this shot's launch)
     float start[3], d[3];
     if (!launch_ray(start, d)) { aimed_at = a, memcpy(aimed_origin, o, sizeof aimed_origin); return; }
     // (from the hand: its launch point moved there too - the game measures its range from it)
@@ -162,7 +170,7 @@ int vr_slingshot_path(float (*pts)[3], int n, float max_len) {
     float len = 0, flown = 0;
     int k = 0;
     memcpy(pts[k++], p, sizeof p);
-    for (int u = 0; k < n && len < max_len; u++) {
+    while (k < n && len < max_len) {
         if (flown >= g_straight) {
             v[1] += g_gravity * dt;
             for (int i = 0; i < 3; i++) v[i] *= drag;

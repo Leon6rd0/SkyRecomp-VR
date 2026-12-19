@@ -25,8 +25,12 @@ float accel_scale() {
     return v;
 }
 float accel_smooth_s() {
-    static float v = -1;
-    if (v < 0) { const char *e = std::getenv("SKYRECOMP_VR_ACCEL_SMOOTH_MS"); v = e ? std::max(0.0f, (float)std::atof(e)) / 1000.0f : 0.0f; }
+    // Keep the original response at 60 Hz, including when the display runs faster than the game.
+    static const float v = [] {
+        const char *e = std::getenv("SKYRECOMP_VR_ACCEL_SMOOTH_MS");
+        if (e) return std::max(0.0f, (float)std::atof(e)) / 1000.0f;
+        return -1.0f / (60.0f * std::log1p(-JoyConTranslator::AccelSmoothing));
+    }();
     return v;
 }
 
@@ -104,17 +108,47 @@ void JoyConTranslator::reset() noexcept {
 
 void JoyConTranslator::updateHand(int index, const SkyVrHand &in, const Quat &referenceYaw, float dt) noexcept {
     Hand &h = hands_[index];
-    if (!in.tracked) {
+    const Quat pose{in.orientation[0], in.orientation[1], in.orientation[2], in.orientation[3]};
+    const float norm2 = pose[0]*pose[0] + pose[1]*pose[1] + pose[2]*pose[2] + pose[3]*pose[3];
+    if (!in.tracked || !std::isfinite(norm2) || norm2 <= 1e-12f ||
+        !std::isfinite(in.position[0]) || !std::isfinite(in.position[1]) || !std::isfinite(in.position[2])) {
         h.valid = h.haveVelocity = false;
+        h.restTime = 0;
+        h.accel = {};
         return;
     }
-    const Quat raw = normalized({in.orientation[0], in.orientation[1], in.orientation[2], in.orientation[3]});
+    h.valid = true;
+    const Quat q = normalized(pose);
+    SkyJoyConSensor &s = h.sensor;
+    const auto dir = direction(q, referenceYaw);
+    std::copy(dir.begin(), dir.end(), s.direction);
     const Vec3 linear{in.linear_velocity[0], in.linear_velocity[1], in.linear_velocity[2]};
     const Vec3 angular{in.angular_velocity[0], in.angular_velocity[1], in.angular_velocity[2]};
-    const bool rest = in.velocity_valid && length(linear) < RestLinearSpeed && length(angular) < RestAngularSpeed;
+    const float speed = length(linear), spin = length(angular);
+    const bool velocity = lastTime_ > 0 && in.velocity_valid && std::isfinite(speed) && std::isfinite(spin);
+    if (!velocity || !h.haveVelocity || dt <= 0.0005f || dt >= 0.1f) {
+        // A repeated display time must neither replay a hit nor displace the previous velocity.
+        // Loss, reacquisition and clock jumps instead start a fresh history for this hand.
+        const bool repeated = velocity && h.haveVelocity && dt == 0;
+        if (!repeated) {
+            h.haveVelocity = velocity;
+            if (velocity) h.velocity = linear;
+            h.accel = {};
+            h.restTime = 0;
+        }
+        s.delta_ns = 0;
+        for (int i = 0; i < 3; i++) {
+            s.gyro[i] = 0;
+            s.accel[i] = -dir[3 * i + 2];  // gravity only, even for a tilted controller
+            s.angle[i] = h.angle[i];
+        }
+        return;
+    }
+    s.delta_ns = static_cast<int64_t>(dt * 1e9f);
+    const bool rest = speed < RestLinearSpeed && spin < RestAngularSpeed;
     if (!rest) {
         h.restTime = 0;
-    } else if (dt > 0 && dt < 0.1f) {
+    } else {
         h.restTime += dt;
         if (h.restTime >= RestSettleSeconds) {
             // OpenXR orientation is already an absolute, runtime-fused pose. Never offset or recenter it here.
@@ -124,41 +158,23 @@ void JoyConTranslator::updateHand(int index, const SkyVrHand &in, const Quat &re
             for (int i = 0; i < 3; i++) h.gyroBias[i] += biasAlpha * (angular[i] - h.gyroBias[i]);
         }
     }
-    const Quat q = raw;
-    SkyJoyConSensor &s = h.sensor;
-    const auto dir = direction(q, referenceYaw);
-    std::copy(dir.begin(), dir.end(), s.direction);
-    s.delta_ns = dt > 0 ? static_cast<int64_t>(dt * 1e9f) : 0;
-
-    Vec3 gyro{};
-    if (in.velocity_valid) {
-        Vec3 w{angular[0] - h.gyroBias[0], angular[1] - h.gyroBias[1], angular[2] - h.gyroBias[2]};
-        if (index == 1 && vr_sword_spatial()) {
-            // The sword out (runtime/hle/vr_sword.c): the turn its blade makes in space, not the wrist's - the
-            // controller's own turn without its twist about the blade (that doesn't move it), plus the turn the hand's
-            // movement gives a blade of SpatialBladeLength (v x b / L): a swing of the arm, the wrist kept still, is
-            // a slash too, in the way the blade moved; the game's slash then follows where the blade went.
-            const Vec3 b = rotate(q, {0, 0, -1});  // (the blade: where the controller points)
-            const float wb = w[0] * b[0] + w[1] * b[1] + w[2] * b[2];
-            const Vec3 bv{b[1] * linear[2] - b[2] * linear[1], b[2] * linear[0] - b[0] * linear[2], b[0] * linear[1] - b[1] * linear[0]};
-            for (int i = 0; i < 3; i++) w[i] = w[i] - wb * b[i] + bv[i] / SpatialBladeLength;
-        }
-        gyro = toJoyCon(w, q);
-        const Vec3 v{in.linear_velocity[0], in.linear_velocity[1], in.linear_velocity[2]};
-        if (h.haveVelocity && dt > 0.0005f && dt < 0.1f) {
-            const float tau = accel_smooth_s();
-            const float k = tau > 0 ? 1.0f - std::exp(-dt / tau) : AccelSmoothing;
-            for (int i = 0; i < 3; i++)
-                h.accel[i] += k * ((v[i] - h.velocity[i]) / dt - h.accel[i]);
-        }
-        else
-            h.accel = {};
-        h.velocity = v;
-        h.haveVelocity = true;
-    } else {
-        h.haveVelocity = false;
-        h.accel = {};
+    Vec3 w{angular[0] - h.gyroBias[0], angular[1] - h.gyroBias[1], angular[2] - h.gyroBias[2]};
+    if (index == 1 && vr_sword_spatial()) {
+        // The sword out (runtime/hle/vr_sword.c): the turn its blade makes in space, not the wrist's - the
+        // controller's own turn without its twist about the blade (that doesn't move it), plus the turn the hand's
+        // movement gives a blade of SpatialBladeLength (b x v / L): a swing of the arm, the wrist kept still, is
+        // a slash too, in the way the blade moved; the game's slash then follows where the blade went.
+        const Vec3 b = rotate(q, {0, 0, -1});  // (the blade: where the controller points)
+        const float wb = w[0] * b[0] + w[1] * b[1] + w[2] * b[2];
+        const Vec3 bv{b[1] * linear[2] - b[2] * linear[1], b[2] * linear[0] - b[0] * linear[2], b[0] * linear[1] - b[1] * linear[0]};
+        for (int i = 0; i < 3; i++) w[i] = w[i] - wb * b[i] + bv[i] / SpatialBladeLength;
     }
+    const Vec3 gyro = toJoyCon(w, q);
+    const float tau = accel_smooth_s();
+    const float k = tau > 0 ? 1.0f - std::exp(-dt / tau) : AccelSmoothing;
+    for (int i = 0; i < 3; i++)
+        h.accel[i] += k * ((linear[i] - h.velocity[i]) / dt - h.accel[i]);
+    h.velocity = linear;
     // Reported acceleration: gravity's direction minus the linear acceleration, in g, in the Joy-Con's axes.
     const Vec3 down = toJoyCon({0, -1, 0}, q);
     const float g = accel_scale() / Gravity;
@@ -169,7 +185,6 @@ void JoyConTranslator::updateHand(int index, const SkyVrHand &in, const Quat &re
         h.angle[i] += s.gyro[i] * dt;
         s.angle[i] = h.angle[i];
     }
-    h.valid = true;
 }
 
 void JoyConTranslator::update(const SkyVrControllers &in) noexcept {
@@ -177,8 +192,10 @@ void JoyConTranslator::update(const SkyVrControllers &in) noexcept {
         reset();
         return;
     }
-    const float dt = lastTime_ && in.time_ns > lastTime_ ? static_cast<float>(in.time_ns - lastTime_) * 1e-9f : 0.0f;
-    lastTime_ = in.time_ns;
+    // Preserve negative deltas for clock resets and reserve zero for equal timestamps.
+    const int64_t time = std::max<int64_t>(in.time_ns, 0);
+    const float dt = static_cast<float>((time - lastTime_) * 1e-9);
+    lastTime_ = time;
     const Quat yaw = yawOnly({in.reference[0], in.reference[1], in.reference[2], in.reference[3]});
     for (int i = 0; i < 2; i++) updateHand(i, in.hand[i], yaw, dt);
 

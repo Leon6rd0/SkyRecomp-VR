@@ -33,6 +33,49 @@ static void stick(void) {
 #undef STEP
 }
 
+static void theatre_routing(void) {
+    for (int mode = 0; mode <= 2; mode++) {
+        VrStickRoute play = vr_stick_route(true, true, false, mode);
+        VrStickRoute theatre = vr_stick_route(true, true, true, mode);
+        VrStickRoute third = vr_stick_route(true, false, false, mode);
+        VrStickRoute menu = vr_stick_route(false, true, false, mode);
+        assert(play.mode == mode && play.rotate_walk);
+        assert(theatre.mode == 2 && !theatre.rotate_walk);
+        assert(third.mode == 2);
+        assert(menu.mode == 2 && !menu.rotate_walk);
+
+        VrRightStick s = {0};
+        int64_t t = 1;
+#define ROUTE(r, x, y) vr_stick_step(&s, x, y, (t += 16000000), (r).mode, 30, 120, false)
+        ROUTE(play, 0, 0);
+        ROUTE(play, 1, 0);
+        VrStickOutput a = ROUTE(theatre, 1, 0);
+        assert(!a.degrees && !a.dpad && a.camera == (mode == 2 ? 1 : 0));
+        for (int dir = -1; dir <= 1; dir += 2) {
+            ROUTE(theatre, 0, 0);
+            a = ROUTE(theatre, 0.1f, dir);
+            assert(a.dpad == dir && !a.camera && !a.degrees);
+        }
+        ROUTE(theatre, 0, 0);
+        a = ROUTE(theatre, -0.9f, 0);
+        assert(a.camera == -0.9f && !a.dpad && !a.degrees);
+        // Drifting diagonally on a pan must not activate a D-pad item.
+        a = ROUTE(theatre, -0.4f, 0.8f);
+        assert(a.camera == -0.4f && !a.dpad && !a.degrees);
+        a = ROUTE(third, -1, 0);
+        assert(a.camera == -1 && !a.dpad && !a.degrees);
+        // A held pan on return must not become a snap or smooth turn.
+        for (int i = 0; i < 3; i++) {
+            a = ROUTE(play, -1, 0);
+            assert(!a.degrees && !a.dpad && a.camera == (mode == 2 ? -1 : 0));
+        }
+        ROUTE(play, 0, 0);
+        a = ROUTE(play, -1, 0);
+        assert(mode == 2 ? a.camera == -1 : a.degrees < 0);
+#undef ROUTE
+    }
+}
+
 static void rates(int hz) {
     VrRightStick s = {0};
     vr_stick_step(&s, 0, 0, 1, 1, 30, 120, false);
@@ -96,12 +139,59 @@ static void door(void) {
     assert(vr_handle_pick(near, d, squeeze) == -1);
 }
 
+static void grip_ownership(void) {
+    for (int hand = 0; hand < 2; hand++) {
+        bool consumed[2] = {false, false};
+        float grip[2] = {1, 1};
+        vr_handle_consume(consumed, -1, grip, true);
+        assert(!consumed[0] && !consumed[1]); // nearby without grabbing
+        vr_handle_consume(consumed, hand, grip, true);
+        assert(consumed[hand] && !consumed[1 - hand]);
+        grip[hand] = 0;
+        vr_handle_consume(consumed, hand, grip, true); // release grace
+        assert(consumed[hand] && !consumed[1 - hand]);
+        vr_handle_consume(consumed, -1, grip, false); // overlay zeroed input
+        assert(consumed[hand] && !consumed[1 - hand]);
+        grip[hand] = 0.8f;
+        vr_handle_consume(consumed, -1, grip, true); // handle gone, still held
+        assert(consumed[hand] && !consumed[1 - hand]);
+        grip[hand] = 0.19f;
+        vr_handle_consume(consumed, -1, grip, true);
+        assert(!consumed[0] && !consumed[1]);
+        grip[hand] = 1;
+        vr_handle_consume(consumed, -1, grip, true);
+        assert(!consumed[0] && !consumed[1]); // normal grip after release
+    }
+}
+
+static void shortcuts(void) {
+    VrShortcut s = {0};
+    for (int i = -1; i <= 1; ++i) {
+        const int want = i ? i : 2;
+        assert(!vr_shortcut_step(&s, true, false, false, false, 0, 0));
+        assert(!vr_shortcut_step(&s, true, true, true, false, 0, 0));
+        assert(vr_shortcut_step(&s, true, true, true, !i, i, 0) == want && s.consumed);
+        assert(vr_shortcut_step(&s, true, true, false, !i, i, 0) == want);
+        assert(!vr_shortcut_step(&s, true, false, false, !i, i, 0) && s.consumed);
+        assert(!vr_shortcut_step(&s, true, false, false, false, 0, 0) && !s.consumed);
+    }
+    vr_shortcut_step(&s, true, false, false, false, 1, 0);
+    assert(!vr_shortcut_step(&s, true, true, true, false, 1, 0)); // turning first
+    vr_shortcut_step(&s, true, true, true, false, 0, 0);
+    assert(vr_shortcut_step(&s, true, true, true, true, 0, 0) == 2);
+    assert(!vr_shortcut_step(&s, false, true, true, true, 0, 0) && !s.consumed); // focus loss
+    assert(!vr_shortcut_step(&s, true, true, true, true, 0, 0));
+}
+
 int main(void) {
     stick();
+    shortcuts();
+    theatre_routing();
     menu();
     door();
+    grip_ownership();
     int hz[] = {30, 45, 60, 72, 90, 120};
     for (unsigned i = 0; i < sizeof hz / sizeof *hz; i++) rates(hz[i]);
-    puts("PASS stick, menu, door, frame rates and interrupted tracking");
+    puts("PASS stick, shortcuts, theatre, menu, door grips, frame rates and interrupted tracking");
     return 0;
 }

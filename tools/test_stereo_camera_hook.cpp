@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 using skyrecomp::vr::StereoCameraHook;
 
@@ -43,6 +44,58 @@ static void world_ndc(const StereoCameraHook::CameraUbo &c, float x, float y, fl
     const float e[3] = {v[0] * x + v[1] * y + v[2] * z + v[3], v[4] * x + v[5] * y + v[6] * z + v[7],
                         v[8] * x + v[9] * y + v[10] * z + v[11]};
     project(c.projection, e[0], e[1], e[2], nx, ny);
+}
+
+// Build with -D__ANDROID__ to exercise Quest's repeated projection path on a host.
+static void repeated_projection() {
+    using Camera = StereoCameraHook::CameraUbo;
+    Camera model = game_camera(), game = model, eye = model, out{};
+    StereoCameraHook::Fov fov{-0.9f, 0.8f, 0.85f, -0.95f};
+    float clip = 5.0f;
+    auto draw = [&] { return StereoCameraHook::withView(model, game.view, eye.view, fov, clip, out); };
+    CHECK(draw());
+    const Camera first = out;
+    model.view[0] = 2;
+    model.view[3] += 100; // a new object at the same buffer address
+    CHECK(draw());
+    CHECK(!std::memcmp(first.projection, out.projection, sizeof out.projection));
+    CHECK(!std::memcmp(model.view, out.view, sizeof out.view));
+
+    // Change one input at a time without changing any pointers.
+    game.view[3] += 2;
+    CHECK(draw());
+    CHECK(near(out.projection[3], -2 * out.projection[0]));
+    eye.view[7] -= 3;
+    CHECK(draw());
+    CHECK(near(out.projection[7], -3 * out.projection[5]));
+    fov.left = -0.7f;
+    CHECK(draw());
+    CHECK(near(out.projection[0], 2.0f / (std::tan(fov.right) - std::tan(fov.left))));
+    clip = 12.0f;
+    CHECK(draw());
+    CHECK(near(out.projection[11], clip));
+    model.projection[10] *= 2;
+    CHECK(draw());
+    CHECK(near(out.projection[10], model.projection[10] * clip));
+    model.projection[5] *= -1;
+    CHECK(draw());
+    CHECK(out.projection[5] < 0);
+
+    // A rejected draw leaves both its output and the next good draw intact, even after a cache hit.
+    const Camera good = out;
+    for (float *p : {&model.view[11], &model.projection[6], &model.projection[14],
+                     &game.view[7], &eye.view[4], &fov.right}) {
+        const float value = *p;
+        *p = NAN;
+        out = first;
+        CHECK(!draw());
+        CHECK(!std::memcmp(&out, &first, sizeof out));
+        *p = value;
+        CHECK(draw());
+        CHECK(!std::memcmp(&out, &good, sizeof out));
+    }
+    CHECK(!StereoCameraHook::direct(model, eye.view, fov, clip, out)); // scaled view is invalid for water
+    CHECK(!std::memcmp(&out, &good, sizeof out));
 }
 
 int main() {
@@ -186,7 +239,8 @@ int main() {
         CHECK(near(chunk_out.view[3], chunk.view[3]));       // (the block's view is kept)
     }
 
+    repeated_projection();
     if (failures) return EXIT_FAILURE;
-    std::printf("StereoCameraHook: ABI, classification, frustum, IPD, reference axes, rotation, rejection OK\n");
+    std::printf("StereoCameraHook: ABI, classification, frustum, IPD, reference axes, rotation, rejection, repeated projection OK\n");
     return EXIT_SUCCESS;
 }

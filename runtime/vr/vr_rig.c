@@ -1,6 +1,7 @@
 // VR camera rig (see vr_rig.h): the eye cameras, Link's own draws hidden in 1st person, and culling.
 #include "vr_rig_internal.h"
 #include "vr_arms.h"
+#include "vr_combat.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -200,9 +201,10 @@ static float near_units(void) {  // (SKYRECOMP_VR_NEAR overrides the setting)
     return env >= 0 ? env : g_near_clip;
 }
 
-void vr_rig_recenter(void) { g_yaw_set = false; }
+void vr_rig_recenter(void) { g_yaw_set = false; vr_rig_break_swing(); }
 
 void vr_rig_toggle_view(void) {
+    vr_rig_break_swing();
     g_vr_config.view_mode = g_vr_config.view_mode ? 0 : 1;
     g_yaw_set = false;
 }
@@ -410,6 +412,7 @@ void vr_rig_begin_frame(void) {
         last_seen = g_memory_seen_before;
         last_mode = mode;
     }
+    if (g_rig.mode != mode) vr_rig_break_swing();
     g_rig.mode = mode;
 }
 
@@ -519,7 +522,7 @@ static bool g_sling_rel_ok;
 static void beetle_measure(void);  // (the Beetle on his wrist: vr_rig_beetle_draw)
 static uint64_t g_hand_count_cur;  // (the hand draw's index count: which pose's mesh)
 static bool hand_block(const VrRigAnchor *a, const float reference[7], const float game[12], float out[12], int side);
-static void update_controller_poses(const VrRigAnchor *a, const float reference[7]);
+static void update_controller_poses(const VrRigAnchor *a, const float reference[7], const float eye[7]);
 static float g_hand_orig[12], g_hand_repl[12];
 static bool g_hand_blocks;
 static bool g_door_blocks;  // (vr_rig_door_draw) this draw is the door's leaf, turned: g_hand_orig -> g_hand_repl
@@ -604,7 +607,7 @@ static bool eye_camera(const float mono[28], const float reference[7], const flo
     }
     float view[12];
     if (!vr_rig_view(&a, reference, eye, vr_rig_units_per_metre(), view)) return false;
-    if (source == 0) update_controller_poses(&a, reference);  // (on the real game camera only: vr_rig_controller_pose)
+    if (source == 0) update_controller_poses(&a, reference, eye);  // (on the real game camera only: vr_rig_controller_pose)
     // Link's hand: on its controller - its own view block replaced (game camera x the controller's hand frame), so
     // its lighting turns with it too
     float hand_mono[28];
@@ -808,6 +811,7 @@ static void link_piece_seen(uint64_t hash, uint64_t count, uint64_t size, const 
 #define HAND_MESH_VB 28672
 #define HAND_REACH 130.0f
 static bool g_grip_ok[2];
+static bool g_pose_dirty = true;  // guarded by g_ctrl_pose_lock
 static float g_grip[2][7];     // (render thread) each controller's grip pose (OpenXR local space: x y z w, position)
 // (g_hand_draw: the draw being recorded is Link's left (0) / right (1) hand, -1 none)
 static struct { uint64_t vb, count; int side; } g_hand_mesh[8];  // (hand meshes learned: which side each is)
@@ -840,6 +844,50 @@ static pthread_mutex_t g_ctrl_pose_lock = PTHREAD_MUTEX_INITIALIZER;  // (writte
 static bool g_aim_ok;                 // (the right controller's aim pose, local space; and its ray in the game world)
 static float g_aim_pose[7], g_aim_world[6];
 static uint64_t g_aim_world_frame;
+// Protected by g_ctrl_pose_lock. Do not refresh the age of an old pose
+// when the same OpenXR display time is polled again between presents.
+static int64_t g_blade_time;
+static uint64_t g_blade_ns;
+static bool g_measured;
+static float g_tip[3];
+static VrBladeSample g_blade;
+
+static void forget_blade(void) {
+    if (g_blade_ns || g_blade.ns) g_blade.epoch++;
+    g_blade_ns = g_blade.ns = 0;
+}
+void vr_rig_break_swing(void) {
+    pthread_mutex_lock(&g_ctrl_pose_lock);
+    forget_blade();
+    pthread_mutex_unlock(&g_ctrl_pose_lock);
+}
+void vr_rig_set_blade(int64_t time, uint64_t now, bool tracked, const float velocity[3]) {
+    pthread_mutex_lock(&g_ctrl_pose_lock);
+    if (!tracked || time <= 0 || !now) {
+        forget_blade();
+    } else if (time != g_blade_time) {
+        if (time < g_blade_time || (uint64_t)(time - g_blade_time) > VR_MOTION_GAP ||
+            now < g_blade_ns || now - g_blade_ns > VR_MOTION_GAP) forget_blade();
+        g_pose_dirty = true;
+        g_blade_ns = now;
+        g_measured = velocity && isfinite(vr_speed2(velocity));
+        if (g_measured) memcpy(g_tip, velocity, sizeof g_tip);
+    } else if (!velocity && g_measured) {
+        forget_blade();
+    }
+    g_blade_time = time > 0 ? time : 0;
+    pthread_mutex_unlock(&g_ctrl_pose_lock);
+}
+bool vr_rig_blade_sample(uint64_t now, VrBladeSample *out) {
+    extern uint64_t renderer_present_count(void);
+    pthread_mutex_lock(&g_ctrl_pose_lock);
+    const bool ok = g_blade.ns && now >= g_blade.ns && now - g_blade.ns <= VR_MOTION_GAP &&
+                    g_ctrl_pose_frame[1] + 3 >= renderer_present_count() + 1;
+    if (ok) *out = g_blade;
+    pthread_mutex_unlock(&g_ctrl_pose_lock);
+    return ok;
+}
+
 bool vr_rig_controller_pose(int side, float c[12]) {
     extern uint64_t renderer_present_count(void);
     if (side < 0 || side > 1) return false;
@@ -849,28 +897,60 @@ bool vr_rig_controller_pose(int side, float c[12]) {
     pthread_mutex_unlock(&g_ctrl_pose_lock);
     return ok;
 }
-static void update_controller_poses(const VrRigAnchor *a, const float reference[7]) {
+static void update_controller_poses(const VrRigAnchor *a, const float reference[7], const float eye[7]) {
     extern uint64_t renderer_present_count(void);
     pthread_mutex_lock(&g_ctrl_pose_lock);
+    // A frame contains many draws sharing the same anchor and inputs.
+    // Reuse only that transform, even within one frame a new sample,
+    // a reference turn or a water-height correction needs recomputing.
+    static VrRigAnchor prev;
+    static float prev_reference[7], prev_units;
+    static uint64_t prev_frame;
+    const uint64_t frame = renderer_present_count() + 1;
+    const float units = vr_rig_units_per_metre();
+    if (!g_grip_ok[1] || g_rig.mode != 1 || g_settling) forget_blade();
+    if (!g_pose_dirty && prev_frame == frame && units == prev_units &&
+        !memcmp(&prev, a, sizeof prev) && !memcmp(prev_reference, reference, sizeof prev_reference)) {
+        pthread_mutex_unlock(&g_ctrl_pose_lock);
+        return;
+    }
+    g_pose_dirty = false;
+    prev_frame = frame;
+    prev_units = units;
+    prev = *a;
+    memcpy(prev_reference, reference, sizeof prev_reference);
     for (int side = 0; side < 2; side++) {
         if (!g_grip_ok[side]) continue;
         float rel[9], off[3], rc[9], p[3];
-        vr_rig_relative(reference, g_grip[side], vr_rig_units_per_metre(), rel, off);
+        vr_rig_relative(reference, g_grip[side], units, rel, off);
         m_mul(a->rotation, rel, rc);
         m_vec(a->rotation, off, p);
         for (int i = 0; i < 3; i++) {
             g_ctrl_pose[side][i * 4 + 0] = rc[i * 3 + 0], g_ctrl_pose[side][i * 4 + 1] = rc[i * 3 + 1];
             g_ctrl_pose[side][i * 4 + 2] = rc[i * 3 + 2], g_ctrl_pose[side][i * 4 + 3] = p[i] + a->origin[i];
         }
-        g_ctrl_pose_frame[side] = renderer_present_count() + 1;
+        g_ctrl_pose_frame[side] = frame;
+    }
+    if (g_blade_ns && g_blade_ns != g_blade.ns) {
+        // Both head and tip velocity are in the same tracking space.
+        // Project the physical velocity only. Virtual turns and locomotion
+        // cannot contribute any sword speed.
+        g_blade.ns = g_blade_ns;
+        g_blade.measured = g_measured;
+        memcpy(g_blade.grip, g_ctrl_pose[1], sizeof g_blade.grip);
+        if (g_measured) {
+            float inv[9];
+            q_matrix(q_conj(q_norm((Quat){eye[0],eye[1],eye[2],eye[3]})), inv);
+            m_vec(inv, g_tip, g_blade.velocity);
+        } else memset(g_blade.velocity, 0, sizeof g_blade.velocity);
     }
     if (g_aim_ok) {  // (the right controller's pointing ray, the same way)
         float rel[9], off[3], rc[9], p[3];
-        vr_rig_relative(reference, g_aim_pose, vr_rig_units_per_metre(), rel, off);
+        vr_rig_relative(reference, g_aim_pose, units, rel, off);
         m_mul(a->rotation, rel, rc);
         m_vec(a->rotation, off, p);
         for (int i = 0; i < 3; i++) g_aim_world[i] = p[i] + a->origin[i], g_aim_world[3 + i] = -rc[i * 3 + 2];
-        g_aim_world_frame = renderer_present_count() + 1;
+        g_aim_world_frame = frame;
     }
     pthread_mutex_unlock(&g_ctrl_pose_lock);
 }
@@ -878,15 +958,18 @@ static void update_controller_poses(const VrRigAnchor *a, const float reference[
 // (vr_input.c, each frame) The right controller's aim pose (OpenXR local space: x y z w, position): where it points.
 void vr_rig_set_aim(bool ok, const float pose[7]) {
     pthread_mutex_lock(&g_ctrl_pose_lock);
+    g_pose_dirty = true;
     g_aim_ok = ok && pose;
     if (g_aim_ok) memcpy(g_aim_pose, pose, sizeof g_aim_pose);
+    else g_aim_world_frame = 0;
     pthread_mutex_unlock(&g_ctrl_pose_lock);
 }
 // The right controller's pointing ray in the game world: its origin and its direction (unit), refreshed with the eyes.
 bool vr_rig_controller_aim(float o[3], float d[3]) {
     extern uint64_t renderer_present_count(void);
     pthread_mutex_lock(&g_ctrl_pose_lock);
-    const bool ok = g_aim_world_frame && g_aim_world_frame + 3 >= renderer_present_count() + 1;
+    const bool ok = g_aim_world_frame && g_aim_world_frame + 3 >= renderer_present_count() + 1 &&
+                    isfinite(vr_speed2(g_aim_world)) && fabsf(vr_speed2(g_aim_world + 3) - 1) < .02f;
     if (ok) memcpy(o, g_aim_world, 12), memcpy(d, g_aim_world + 3, 12);
     pthread_mutex_unlock(&g_ctrl_pose_lock);
     return ok;
@@ -914,6 +997,9 @@ void vr_rig_set_grips(bool left_ok, const float left[7], bool right_ok, const fl
     const uint64_t f = renderer_present_count() + 1;
     const bool ok[2] = {left_ok && left, right_ok && right};
     const float *pose[2] = {left, right};
+    pthread_mutex_lock(&g_ctrl_pose_lock);
+    g_pose_dirty = true;
+    if (!ok[1]) forget_blade();
     for (int s = 0; s < 2; s++) {
         if (ok[s]) {
             if (log && lost[s]) fprintf(stderr, "[hand-log] frame %llu controller %d pose back after %d frames\n", (unsigned long long)f, s, lost[s]);
@@ -925,6 +1011,7 @@ void vr_rig_set_grips(bool left_ok, const float left[7], bool right_ok, const fl
             g_grip_ok[s] = good[s] && good[s] + GRIP_HOLD >= f;  // (the last good pose, for a moment)
         }
     }
+    pthread_mutex_unlock(&g_ctrl_pose_lock);
 }
 // ---- 1st person: what his hands hold (the sword, the shield). They're rigid draws of their own, posed by the game
 // on his hand's joint; placed with the hand, they'd stay where the game animates them while the hand drawn goes to

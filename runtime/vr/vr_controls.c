@@ -12,6 +12,8 @@
 #if SKYRECOMP_HAS_OPENXR
 #include "hle.h"
 #include "nvn/vulkan/JoyConTranslator.h"
+#include "vr_combat.h"
+#include "vr_rig.h"
 
 static bool controllers_off(void) {  // (test) SKYRECOMP_VR_NO_INPUT=1: controllers ignored, for scripted runs
     static int off = -1;
@@ -269,8 +271,16 @@ bool vr_joycon_state(VrJoyConState *state) {
 // Skyward Strike asks for a nearly upright, steady Joy-Con. Real VR grips have controller-specific pitch offsets
 // and considerably more resting jitter than a calibrated Joy-Con. Once the sword is already raised mostly upward,
 // report the intended cardinal pose and remove only low-rate jitter; swings below this cone remain completely raw.
-static void skyward_strike_assist(SkyJoyConSensor *s) {
-    if (s->direction[5] < 0.72f) return;  // Joy-Con +Y follows the controller's pointing axis.
+static void skyward_strike_assist(SkyJoyConSensor *s, bool pointing) {
+    static VrCharge hold;
+    extern bool vr_sword_out(void);
+    VrBladeSample blade = {0};
+    const bool sword = !pointing && vr_sword_out() && !vr_game_paused() &&
+                       vr_rig_blade_sample(SDL_GetTicksNS(), &blade) && blade.measured;
+    float impulse[3];
+    for (int i = 0; i < 3; i++) impulse[i] = s->accel[i] + s->direction[3*i+2];
+    if (!vr_charge_step(&hold, blade.ns, blade.epoch, sword, s->direction[5],
+                        vr_speed2(blade.velocity), s->gyro, vr_speed2(impulse))) return;
     float x = s->direction[0], y = s->direction[1];
     const float n = sqrtf(x * x + y * y);
     if (n > 1e-4f) x /= n, y /= n; else x = 1.0f, y = 0.0f;
@@ -288,12 +298,16 @@ bool vr_joycon_sensor(int device, VrJoyConSensor *sensor) {
     extern bool motion_joycon_mode(void);
     if (!sensor || controllers_off() || !motion_joycon_mode() || !sky_joycon_sensor(device, &s)) return false;
     // (the right Joy-Con: an aimed item, the menu pointer, the sword)
-    if (device == 1 && !aim_pointer(&s) && !panel_pointer(&s)) skyward_strike_assist(&s);
+    if (device == 1) {
+        const bool pointing = panel_pointer(&s) || aim_pointer(&s);
+        skyward_strike_assist(&s, pointing);
+    }
     memcpy(sensor, &s, sizeof s);
     return true;
 }
 
 #else
+bool vr_game_paused(void) { return false; }
 bool vr_menu_beam(float o[3], float d[3], float *len) { (void)o; (void)d; (void)len; return false; }
 float vr_menu_scroll(void) { return 0; }
 bool vr_menu_ray(float *u, float *v, bool *click) { (void)u; (void)v; if (click) *click = false; return false; }

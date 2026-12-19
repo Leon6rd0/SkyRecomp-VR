@@ -686,6 +686,7 @@ void vr_turn(float radians) {
 static void apply_turn(void) {
     const float d = atomic_exchange(&g_turn_pending, 0.0f);
     if (d == 0.0f || !reference_valid) return;
+    if (g_vr_config.turn_mode == 0) vr_rig_break_swing();
     const float hx = (frame.views[0].pose.position.x + frame.views[1].pose.position.x) * 0.5f;
     const float hz = (frame.views[0].pose.position.z + frame.views[1].pose.position.z) * 0.5f;
     const float s = sinf(d * 0.5f), c = cosf(d * 0.5f);  // yaw(d) * reference (yaw only: x = z = 0)
@@ -1767,6 +1768,13 @@ static bool marker_pose(XrPosef *pose, float *size) {
     return true;
 }
 
+// Keep the native reticle until we can place its replacement.
+bool vr_marker_available(void) {
+    XrPosef pose;
+    float size;
+    return vr_stereo_active() && !menu_acquired && marker_pose(&pose, &size);
+}
+
 // (device.c, VR present, the menu up) The menu's image (ImGui, top-down, premultiplied; layout GENERAL) into the
 // menu panel's swapchain.
 bool vr_record_menu_copy(void *command_buffer, void *menu_image, uint32_t w, uint32_t h) {
@@ -2449,6 +2457,7 @@ bool vr_vulkan_init(void *instance, void *physical_device, void *device, uint32_
 }
 void vr_shutdown(void) {}
 void vr_poll(void) {}
+bool vr_marker_available(void) { return false; }
 bool vr_frame_begin(void) { return false; }
 bool vr_stereo_active(void) { return false; }
 void vr_recenter(void) {}

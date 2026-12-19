@@ -25,6 +25,7 @@
 #include "vr_settings.h"
 #include "vr_rig.h"
 #include "vr_interaction.h"
+#include "vr_combat.h"
 #include "nvn/vulkan/JoyConTranslator.h"
 
 enum {
@@ -118,16 +119,7 @@ static XrSpace aim_space[2], grip_space[2];
 static _Atomic int g_pointer_hand = -1;   // (menu_input) the hand the menu pointer follows, -1 none
 static _Atomic bool g_pointer_held;       // the trigger is being pulled: the pointer stays where it was
 static _Atomic uint64_t g_last_space;     // (vr_input_sync) the space hands are located in
-static _Atomic float g_blade_tip_speed;   // (vr_input_sync) the right hand's sword tip, m/s in the room
-static _Atomic uint64_t g_blade_tip_at;   // ... when (SDL ns)
-// (hle/vr_sword.c, game thread) the sword tip's speed from the controller's own motion; false if not measured lately
-bool vr_input_blade_speed(float *mps) {
-    const uint64_t at = atomic_load(&g_blade_tip_at);
-    if (!at || SDL_GetTicksNS() - at > 100000000ull) return false;
-    *mps = atomic_load(&g_blade_tip_speed);
-    return true;
-}
-static void locate_hand(XrSpace hand, XrSpace space, XrTime time, SkyVrHand *out);
+static bool locate_hand(XrSpace hand, XrSpace space, XrTime time, SkyVrHand *out);
 
 static bool ok(XrResult r, const char *what) {
     if (XR_SUCCEEDED(r)) return true;
@@ -239,6 +231,21 @@ static bool menu_input(SkyVrControllers *s) {
     if (s->active && !(s->buttons & SKY_JC_LSTICK)) wait_stick = false;
     const bool stick = !wait_stick && (s->buttons & SKY_JC_LSTICK) != 0;
     if (stick && !stick_was) stick_pending = true, stick_down_at = now;
+#if defined(__ANDROID__)
+    static VrShortcut shortcut;
+    const bool available = s->active && !refocus && !was_captured && !menu_input_captured();
+    const int key = vr_shortcut_step(&shortcut, available, stick, stick_pending,
+                                     (s->buttons & SKY_JC_X) != 0, s->stick[1][0], s->stick[1][1]);
+    if (shortcut.consumed) {
+        stick_pending = false;
+        pulse_until = 0;
+        s->buttons &= ~(uint32_t)SKY_JC_X;
+        if (key) s->buttons |= key == 2 ? SKY_JC_Y : key < 0 ? SKY_JC_LEFT : SKY_JC_RIGHT;
+        s->stick[1][0] = s->stick[1][1] = 0;
+    } else if (shortcut.ready && stick_pending && stick && fabsf(s->stick[1][0]) > fabsf(s->stick[1][1])) {
+        s->stick[1][0] = 0;  // don't smooth-turn on the way to the D-pad threshold
+    }
+#endif
     if (stick_pending && stick && now - stick_down_at >= 0.6) {
         stick_pending = false;
         menu_vr_toggle();
@@ -368,23 +375,30 @@ static XrVector2f get_vec2(int a) {
     return (XrVector2f){0, 0};
 }
 
-static void locate_hand(XrSpace hand, XrSpace space, XrTime time, SkyVrHand *out) {
+static bool locate_hand(XrSpace hand, XrSpace space, XrTime time, SkyVrHand *out) {
     XrSpaceVelocity vel = {.type = XR_TYPE_SPACE_VELOCITY};
     XrSpaceLocation loc = {.type = XR_TYPE_SPACE_LOCATION, .next = &vel};
     memset(out, 0, sizeof *out);
-    if (!hand || XR_FAILED(p_xrLocateSpace(hand, space, time, &loc))) return;
+    if (!hand || XR_FAILED(p_xrLocateSpace(hand, space, time, &loc))) return false;
     const XrSpaceLocationFlags valid = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
-    if ((loc.locationFlags & valid) != valid) return;
+    if ((loc.locationFlags & valid) != valid) return false;
+    const XrSpaceLocationFlags live = XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT | XR_SPACE_LOCATION_POSITION_TRACKED_BIT;
+    const bool measured = (loc.locationFlags & live) == live;
+    const XrQuaternionf q = loc.pose.orientation;
+    const XrVector3f p = loc.pose.position;
+    if (!(fabsf(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w - 1) < .02f) ||
+        !isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) return false;
     out->tracked = true;
     out->orientation[0] = loc.pose.orientation.x; out->orientation[1] = loc.pose.orientation.y;
     out->orientation[2] = loc.pose.orientation.z; out->orientation[3] = loc.pose.orientation.w;
     out->position[0] = loc.pose.position.x; out->position[1] = loc.pose.position.y; out->position[2] = loc.pose.position.z;
     const XrSpaceVelocityFlags both = XR_SPACE_VELOCITY_LINEAR_VALID_BIT | XR_SPACE_VELOCITY_ANGULAR_VALID_BIT;
-    out->velocity_valid = (vel.velocityFlags & both) == both;
+    out->velocity_valid = measured && (vel.velocityFlags & both) == both;
     out->linear_velocity[0] = vel.linearVelocity.x; out->linear_velocity[1] = vel.linearVelocity.y;
     out->linear_velocity[2] = vel.linearVelocity.z;
     out->angular_velocity[0] = vel.angularVelocity.x; out->angular_velocity[1] = vel.angularVelocity.y;
     out->angular_velocity[2] = vel.angularVelocity.z;
+    return measured;
 }
 
 void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
@@ -398,6 +412,7 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
     atomic_store(&g_last_space, s.active ? (uint64_t)(uintptr_t)space : 0);
     extern bool vr_game_paused(void);
     const bool paused = s.active && vr_game_paused();
+    bool aim_live[2] = {false, false}, occupied[2] = {false, false};
     if (s.active) {
         s.time_ns = time;
         if (reference) memcpy(s.reference, reference, sizeof s.reference);
@@ -419,27 +434,15 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
         s.stick[0][0] = ls.x; s.stick[0][1] = ls.y;
         { extern float g_door_stick; g_door_stick = sqrtf(ls.x * ls.x + ls.y * ls.y); }  // (hle/door.c trace)
         s.stick[1][0] = rs.x; s.stick[1][1] = rs.y;
-        for (int h = 0; h < 2; h++) locate_hand(aim_space[h], space, time, &s.hand[h]);
-        // the sword's tip in the right hand, its speed in the room (m/s) - the hand's own motion, not walking or
-        // turning (hle/vr_sword.c): v + w x r, r the blade (0.8 m along the controller's -z)
-        const SkyVrHand *r = &s.hand[1];
-        if (r->tracked && r->velocity_valid) {
-            const float *q = r->orientation, x = q[0], y = q[1], z = q[2], w = q[3];
-            const float b[3] = {-0.8f * 2 * (x * z + w * y), -0.8f * 2 * (y * z - w * x), -0.8f * (1 - 2 * (x * x + y * y))};
-            const float *v = r->linear_velocity, *a = r->angular_velocity;
-            const float t[3] = {v[0] + a[1] * b[2] - a[2] * b[1], v[1] + a[2] * b[0] - a[0] * b[2], v[2] + a[0] * b[1] - a[1] * b[0]};
-            atomic_store(&g_blade_tip_speed, sqrtf(t[0] * t[0] + t[1] * t[1] + t[2] * t[2]));
-            atomic_store(&g_blade_tip_at, SDL_GetTicksNS());
-        }
+        for (int h = 0; h < 2; h++) aim_live[h] = locate_hand(aim_space[h], space, time, &s.hand[h]);
     }
-    {   // (the right controller's pointing ray for aiming items: runtime/vr/vr_rig.c, runtime/hle/vr_aim.c)
-        extern void vr_rig_set_aim(bool ok, const float pose[7]);
+    const bool captured = menu_input(&s);
+    {   // The item ray belongs to active play. The menu has its own pointer.
         const SkyVrHand *r = &s.hand[1];
         const float pose[7] = {r->orientation[0], r->orientation[1], r->orientation[2], r->orientation[3],
                                r->position[0], r->position[1], r->position[2]};
-        vr_rig_set_aim(s.active && r->tracked, pose);
+        vr_rig_set_aim(aim_live[1] && !captured && !paused, pose);
     }
-    const bool captured = menu_input(&s);
     if (captured) {
         // The overlay has already sampled its pointer and scroll input.
         // Stop local gestures too, before the game-thread input filter.
@@ -449,14 +452,15 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
     }
     extern bool player_eye(float eye[3]);
     const bool in_world = s.active && !captured && !paused && player_eye(NULL);
-    const bool vr_turning = in_world && g_vr_config.turn_mode != 2 && g_vr_config.view_mode == 1;
+    const bool first = g_vr_config.view_mode == 1;
     VrRigAnchor follow;
-    const bool theatre = vr_turning && (vr_rig_settling() || vr_rig_follow_anchor(&follow));
+    const bool theatre = in_world && first && (vr_rig_settling() || vr_rig_follow_anchor(&follow));
+    VrStickRoute route = vr_stick_route(in_world, first, theatre, g_vr_config.turn_mode);
     static VrRightStick right;
     const bool right_used = fabsf(s.stick[1][0]) > 0.25f || fabsf(s.stick[1][1]) > 0.25f;
     VrStickOutput intent = vr_stick_step(&right, s.stick[1][0], s.stick[1][1], time,
-        vr_turning ? g_vr_config.turn_mode : 2, g_vr_config.snap_turn_angle,
-        g_vr_config.smooth_turn_speed, !s.active || captured || theatre);
+        route.mode, g_vr_config.snap_turn_angle,
+        g_vr_config.smooth_turn_speed, !s.active || captured);
     if (intent.dpad) s.buttons |= intent.dpad > 0 ? SKY_JC_UP : SKY_JC_DOWN;
     s.stick[1][0] = intent.camera;
     s.stick[1][1] = 0;
@@ -471,7 +475,7 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
         static int mode = -1;
         if (mode < 0) { const char *e = getenv("SKYRECOMP_VR_STICK_FOLLOWS"); mode = e && !strcmp(e, "camera") ? 0 : 1; }
         extern float vr_rig_view_yaw(void);
-        if (mode && in_world && !theatre) {
+        if (mode && route.rotate_walk) {
             // VR Options > Movement Direction: the head, or where the left / right controller points (the head
             // while that controller points too steeply up or down, or isn't tracked)
             extern bool vr_rig_pointing_yaw(const float reference[4], const float q[4], float *yaw);
@@ -531,11 +535,10 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
             float near_face[2] = {0, 0};  // (which of the door's two handles each hand is nearer - either can be held)
             extern bool door_handle_on(float face, float w[3]);
             for (int h = 0; h < 2; h++) {
-                const bool tracked = interactive && s.hand[h].tracked && isfinite(grip[h]);
+                const bool tracked = interactive && aim_live[h] && isfinite(grip[h]);
                 fresh[h] = tracked && !squeezed[h] && grip[h] >= 0.55f;
                 if (!tracked || fresh[h]) squeezed[h] = true;
                 else if (grip[h] < 0.20f) squeezed[h] = false;
-                if (grip[h] < 0.20f) consumed[h] = false;
                 if (have_handle && tracked && vr_rig_controller_world(h, cw)) {
                     float best = 1e30f;
                     for (int f = 0; f < 2; f++) {
@@ -574,7 +577,6 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
                     extern void door_set_handle_face(float face);
                     door_set_handle_face(near_face[h]);
                     hand = h;
-                    consumed[h] = true;
                     turned = fabsf(door_open()) > 0.01f;
                     rattled = a0_set = false;
                     loose_since = 0;
@@ -584,7 +586,7 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
                     haptic(h, 0.3f, 20);
                 }
             } else if (hand >= 0 && vr_handle_release(&loose_since, (int64_t)SDL_GetTicksNS(),
-                                                       grip[hand], s.hand[hand].tracked)) {
+                                                       grip[hand], aim_live[hand])) {
                 LOG("[door] let go: turned %.0f deg, pulled %.0f cm\n", best_turn * 57.2958f, best_pull * 100);
                 hand = -1;
                 opening = false;
@@ -643,14 +645,11 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
                 extern void vr_rig_door_grab(int side);
                 vr_rig_door_grab(have_handle ? hand : -1);
             }
-            if (g_vr_config.door_mode == 1 && at_door) s.buttons &= ~(uint32_t)SKY_JC_A;  // (gesture only)
+            if (g_vr_config.door_mode == 1 && have_handle) s.buttons &= ~(uint32_t)SKY_JC_A;  // (gesture only)
             // (open wide, Link walks through the doorway by himself - hle/door.c door_step_tick - and it shuts behind him;
             // otherwise the door stays as it was left until he is far from it)
-            // (at a door the grips are the gesture's, not the game's L / R: squeezed, they made Link leave the door)
-            if ((at_door && gesture) || hand >= 0) {
-                for (int h = 0; h < 2; h++) if (grip[h] >= 0.20f) consumed[h] = true;
-                s.l = s.r = 0;
-            }
+            vr_handle_consume(consumed, hand, grip, s.active && !captured);
+            for (int h = 0; h < 2; h++) occupied[h] = consumed[h];
             if (consumed[0]) s.l = 0;
             if (consumed[1]) s.r = 0;
         }
@@ -658,11 +657,13 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
     // The game's motion sensors follow the aim poses (where each controller points); the grip poses (the controller
     // in the palm) place the wrist HUD.
     SkyVrHand grip[2] = {0};
-    if (s.active)
-        for (int h = 0; h < 2; h++) locate_hand(grip_space[h], space, time, &grip[h]);
+    bool live[2] = {false, false};
+    for (int h = 0; h < 2; h++) {
+        if (s.active) live[h] = locate_hand(grip_space[h], space, time, &grip[h]);
+        if (captured || paused || occupied[h]) s.hand[h].velocity_valid = false;
+    }
     sky_joycon_update(&s);
-    // In Auto mode, meaningful OpenXR use selects motion controls. Merely enabling VR never prevents using an SDL
-    // gamepad in the headset; whichever source the player uses most recently wins.
+    // Mark active motion input for Auto mode.
     static bool motion_ready;
     const bool ready = s.active && !captured && s.hand[0].tracked && s.hand[1].tracked;
     float speed = 0.0f;
@@ -684,6 +685,14 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
     }
     vr_set_grip_poses(s.active && grip[0].tracked, pose[0], s.active && grip[1].tracked, pose[1]);
 
+    // Cosmetic pose retention must never extend a physical swing. Publish
+    // the grip and its velocity from the same controller sample.
+    extern bool vr_aim_item_active(void);
+    const bool blade = in_world && first && !theatre && live[1] && !occupied[1] && !vr_aim_item_active();
+    float velocity[3];
+    const bool measured = blade && grip[1].velocity_valid &&
+        vr_tip_velocity(grip[1].orientation, grip[1].linear_velocity, grip[1].angular_velocity, velocity);
+    vr_rig_set_blade(time, SDL_GetTicksNS(), blade, measured ? velocity : NULL);
 }
 
 #endif

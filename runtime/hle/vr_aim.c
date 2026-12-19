@@ -27,6 +27,7 @@
 bool game_camera_view(float view[12]);  // runtime/hle/player.c: the game camera (world -> camera), as this frame's
 bool vr_rig_controller_aim(float o[3], float d[3]);  // runtime/vr/vr_rig.c: the right controller's ray, game world
 extern uint64_t renderer_present_count(void);
+bool vr_game_paused(void);
 
 #define NS 48
 #define RANGE_NEAR 20.0f
@@ -40,6 +41,12 @@ int vr_slingshot_path(float (*pts)[3], int n, float max_len);  // runtime/hle/vr
 bool vr_slingshot_on(void);
 static uint64_t g_sling_frame = ~0ull;
 void vr_aim_slingshot_seen(void) { g_sling_frame = renderer_present_count(); }  // (exec.c: its reticle is on screen)
+// Free sword swings yield to an aimed item even with the 3D reticle and controller aiming disabled.
+bool vr_aim_item_active(void) {
+    const uint64_t f = renderer_present_count();
+    return (g_center_frame != ~0ull && f - g_center_frame <= 2) ||
+           (g_sling_frame != ~0ull && f - g_sling_frame <= 2);
+}
 // The Slingshot aimed with the controller: its seed's flight is probed (vr_slingshot_path) and the marker shown there
 bool vr_aim_slingshot(void) {
     return g_sling_frame != ~0ull && g_sling_frame + 10 >= renderer_present_count() && vr_slingshot_on();
@@ -233,15 +240,20 @@ bool vr_aim_pointer(float *u_out, float *v_out) {
     static float bias[2];
     static uint64_t last;
     const uint64_t f = renderer_present_count();
+    // A menu can open while the last item reticle is still recent. Let the panel take the pointer immediately.
+    if (!g_vr_hud_config.aim_with_controller || vr_game_paused()) {
+        bias[0] = bias[1] = 0;
+        return false;
+    }
     // The Slingshot aimed with the controller (vr_slingshot.c): its shot goes where the hand points whatever the game
     // aims at, so the game is held still - its pointer at the screen's centre - rather than turning its camera and
     // its aim with the controller's motion (the controls felt like the gyro's, not the hand's place).
-    if (g_vr_hud_config.aim_with_controller && vr_aim_slingshot()) {
+    if (vr_aim_slingshot()) {
         *u_out = 0.5f, *v_out = 0.5f;
         bias[0] = bias[1] = 0;
         return true;
     }
-    if (!g_vr_hud_config.aim_with_controller || g_center_frame == ~0ull || g_center_frame + 10 < f) {
+    if (g_center_frame == ~0ull || g_center_frame + 10 < f) {
         bias[0] = bias[1] = 0;  // (no reticle on screen: the next item starts afresh)
         return false;
     }

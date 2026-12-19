@@ -25,6 +25,7 @@
 #include "../../vr/vr_panel_bounds.h"
 #include "../../vr/vr_rig.h"
 #include "../../vr/vr_arms.h"
+#include "../../vr/vr_visibility.h"
 #include "multiview.h"
 #include "../paint_filter.h"
 #include "../output_scale.h"
@@ -32,6 +33,7 @@
 static uint64_t stat_draws, stat_skipped, stat_passes, stat_dispatches, stat_wait_ns, stat_flushes, stat_feedback_copies;
 static uint64_t stat_descriptor_hits, stat_descriptor_misses;
 static uint64_t stat_vr_shared_lists;
+static uint64_t stat_clipped[2], stat_clip_vertices[2];
 static uint64_t stat_mv_passes, stat_mv_draws, stat_mv_skipped;  // (VR multiview, begin_pass)
 static bool g_stereo_camera_patched;
 static uint64_t g_last_scene_frame;  // (the HUD layer, below: the last frame that drew a 3D scene)
@@ -991,6 +993,12 @@ const char *renderer_stats(void) {
     }
     stat_draws = stat_skipped = stat_passes = stat_dispatches = stat_flushes = stat_wait_ns = 0;
     stat_descriptor_hits = stat_descriptor_misses = 0;
+    if (prof && (stat_clipped[0] || stat_clipped[1])) {
+        LOG("[vk] outside eye frustum: batches %llu/%llu, vertices %llu/%llu (left/right)\n",
+            (unsigned long long)stat_clipped[0], (unsigned long long)stat_clipped[1],
+            (unsigned long long)stat_clip_vertices[0], (unsigned long long)stat_clip_vertices[1]);
+    }
+    stat_clipped[0] = stat_clipped[1] = stat_clip_vertices[0] = stat_clip_vertices[1] = 0;
     stat_vr_shared_lists = 0;
     stat_mv_passes = stat_mv_draws = stat_mv_skipped = 0;
     return stats_text;
@@ -2019,6 +2027,7 @@ typedef struct {
     VkDescriptorSetLayout set_layout[2];
     VkPipelineLayout layout;
     bool vs_uses_vid;
+    bool rigid_clip;  // verified position transform, eligible for per-eye culling
     bool mv;  // (VR multiview: both eyes, multiview.c)
     bool inline_build;  // first wanted by a draw that waits (draw_must_wait): translate and compile right away
     _Atomic int state;  // 0 building, 1 ready, 2 failed
@@ -2095,6 +2104,16 @@ static void translate_program(void *arg) {
         return;
     }
     if (p->code[1]) p->fs_hash = hmix(1469598103934665603ull, (const void *)(uintptr_t)(p->code[1] + 0x30), 0x200);
+#ifdef __ANDROID__
+    // Match the complete translated vertex shader, including its options.
+    // Only these variants use precisely P * MV * vec4(attribute0.xyz, 1).
+    // A translator change or unknown material falls back to the GPU.
+    const char *clip = getenv("SKYRECOMP_QUEST_CLIP");
+    if (p->vi->attr_mask == 15 && !p->mv && (!clip || strcmp(clip, "0"))) {
+        const uint64_t h = hmix(1469598103934665603ull, p->vi->msl, strlen(p->vi->msl));
+        p->rigid_clip = h == 0xadca850bb4186d63ull || h == 0x910760ddc7af3986ull;
+    }
+#endif
     p->vs_uses_vid = strstr(p->vi->msl, "gl_VertexIndex") != NULL;
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
@@ -2849,6 +2868,8 @@ static VkDescriptorBufferInfo ubo_span(VkSpan s, uint64_t size) {
 // target.
 static bool g_aim_draw;
 static bool g_arm_draw;
+static const float *prepared_source;  // valid only for the current draw
+static float prepared_camera[28];
 static VrArmPalette g_arm_palette;
 static NvnTexture *g_aim_depth;
 static uint64_t g_aim_main_frame[2] = {~0ull, ~0ull};
@@ -2962,8 +2983,12 @@ static VkDescriptorBufferInfo cbuf_info(int stage, ShaderInfo *si, int k, uint32
         size >= 28 * sizeof(float) && vr_stereo_active()) {
         float camera[28];
         const float *source = (const float *)(uintptr_t)r.addr;
-        const bool camera_patched = stage == 1 ? vr_patch_scene_fragment_ubo(vk_vr_eye(), camera, source, size)
-                                               : vr_patch_scene_ubo(vk_vr_eye(), camera, source, size);
+        bool camera_patched;
+        if (stage == 0 && source == prepared_source) {
+            memcpy(camera, prepared_camera, sizeof camera);
+            camera_patched = true;
+        } else if (stage == 1) camera_patched = vr_patch_scene_fragment_ubo(vk_vr_eye(), camera, source, size);
+        else camera_patched = vr_patch_scene_ubo(vk_vr_eye(), camera, source, size);
         if (camera_patched && stage == 0) {  // VR aiming (runtime/hle/vr_aim.c): the main view's camera per eye
             float ho[12], hr[12];  // (not a hand's or the door's draw: its block was replaced before the eye's)
             if (!vr_rig_hand_blocks(ho, hr) && aim_main_target((int)vk_vr_eye())) {
@@ -4368,6 +4393,7 @@ static void draw(CmdRec *r, bool indexed) {
     if (menu_sub) g_hud_sub_from = g_menu_screen, g_hud_sub_to = &g_hud_tex;
     eye_memo_rec = r;
     draw_(r, indexed);
+    prepared_source = NULL;
     g_arm_draw = false;
     g_aim_draw = false;  // (VR aiming: set by hud_route for this draw only)
     linear_rt_writeback();
@@ -4492,6 +4518,8 @@ static int aim_piece(Prog *pr, bool mv) {
             if (vr_aim_enabled() || sling) aim_probe();
         }
         if (sling) {
+            extern bool vr_marker_available(void);
+            if (!vr_marker_available()) return 0;
             static int said;
             if (!said++) LOG("[vr] aiming: the Slingshot's reticle is replaced by the marker where the seed will land\n");
             return -1;
@@ -4639,6 +4667,7 @@ static void hud_mark_scene_targets(Prog *pr) {
 
 static uint64_t prof_tp_;
 static void draw_(CmdRec *r, bool indexed) {
+    prepared_source = NULL;
     const VrArmVertex *arm_vertices = NULL;
     unsigned arm_count = 0;
     g_arm_draw = false;
@@ -5043,6 +5072,33 @@ static void draw_(CmdRec *r, bool indexed) {
         extern void widescreen_scene_ubo(const float *u, uint64_t size);  // (the camera's view-projection)
         if (st.ubuf[0][5].addr) widescreen_scene_ubo((const float *)(uintptr_t)st.ubuf[0][5].addr, st.ubuf[0][5].size);
     }
+#ifdef __ANDROID__
+    // Rigid scene batches only. Leave all other paths, including skinning,
+    // instancing, HUD, mirrors, storage writes and multiview, untouched.
+    if (pr->rigid_clip && !mv && !indexed && !arm_count && !g_hud_candidate && !g_aim_draw &&
+        !g_draw_screen_composite && !g_mirror_w && !view_fade_draw && !st.ds[3] &&
+        st.rt.depth && st.rt.ncolor == 1 && st.rt.color[0] && st.rt.color[0]->width >= 1200 &&
+        !pr->vi->uses_gmem && !pr->fi->uses_gmem && !pr->vi->uses_gmem_store && !pr->fi->uses_gmem_store &&
+        r->x[0] == 4 && !r->x[1] && r->x[2] <= UINT32_MAX && r->x[4] <= 1 &&
+        st.nstream >= 1 && st.stream[0][0] == 36 && !st.stream[0][1] && st.nattrib >= 1 && st.attrib[0] == 34 &&
+        st.vbuf[0].addr && st.ubuf[0][0].addr && st.ubuf[0][0].size >= sizeof prepared_camera &&
+        pr->vi->cbuf_size[3] >= sizeof prepared_camera && vr_stereo_active() && vr_rig_cull_trusted()) {
+        const Range cam = st.ubuf[0][0], v = st.vbuf[0];
+        const float *source = (const float *)(uintptr_t)cam.addr;
+        if (vr_patch_scene_ubo(vk_vr_eye(), prepared_camera, source, cam.size)) {
+            prepared_source = source;
+            float orig[12], repl[12];
+            if (!vr_rig_hand_blocks(orig, repl) &&
+                vr_mesh_outside(prepared_camera, (const void *)(uintptr_t)v.addr, v.size, (uint32_t)r->x[2])) {
+                const unsigned eye = vk_vr_eye() & 1;
+                stat_clipped[eye]++;
+                stat_clip_vertices[eye] += r->x[2];
+                stat_skipped++;
+                return;
+            }
+        }
+    }
+#endif
     if (g_debug_frame) debug_draw(pr, r, indexed);
     if (ct_on()) ct_draw(pr, "draw");
     alias_draw_check();

@@ -17,6 +17,19 @@ typedef struct {
     float camera;
 } VrStickOutput;
 
+typedef struct {
+    int mode;
+    bool rotate_walk;
+} VrStickRoute;
+
+// Theatre uses the game's camera and movement frame even when the player
+// chose native camera control for first person. Keep D-pad gestures available.
+static inline VrStickRoute vr_stick_route(bool in_world, bool first_person, bool theatre, int turn_mode) {
+    bool free_walk = in_world && !theatre;
+    return (VrStickRoute){.mode = free_walk && first_person ? turn_mode : 2,
+                          .rotate_walk = free_walk};
+}
+
 // A single gesture owns the stick until it returns to centre. Modes 0/1
 // turn the VR reference, 2 passes horizontal input to the game's camera.
 static inline VrStickOutput vr_stick_step(VrRightStick *s, float x, float y, int64_t now,
@@ -50,6 +63,7 @@ static inline VrStickOutput vr_stick_step(VrRightStick *s, float x, float y, int
     if (s->axis == 1 || s->axis == -1) {
         out.dpad = s->axis;
     } else if (mode == 2) {
+        if (ax > 0.4f && ax > ay) s->axis = 2;
         out.camera = x;
     } else if (mode == 0) {
         if (!s->axis && ax > 0.7f && ax > ay) {
@@ -62,6 +76,42 @@ static inline VrStickOutput vr_stick_step(VrRightStick *s, float x, float y, int
         out.degrees = copysignf(t * speed * fminf(0.05f, (float)dt * 1e-9f), x);
     }
     return out;
+}
+
+// Touch lacks three dedicated buttons. Press the left stick first,
+// then click the right stick (Y) or deflect it horizontally (D-pad).
+// A turn already in progress cannot become a shortcut. After a shortcut
+// both controls must return to neutral before either resumes its own job.
+typedef struct {
+    bool ready, consumed;
+    int key;  // -1 left, 1 right, 2 Y
+} VrShortcut;
+
+static inline int vr_shortcut_step(VrShortcut *s, bool live, bool left, bool pending,
+                                   bool click, float x, float y) {
+    const bool centre = !click && fabsf(x) < .25f && fabsf(y) < .25f;
+    if (!live || !isfinite(x) || !isfinite(y)) {
+        *s = (VrShortcut){0};
+        return 0;
+    }
+    if (s->consumed) {
+        if (!left && centre) *s = (VrShortcut){.ready = true};
+        else if (!left || (s->key == 2 ? !click : s->key*x < .4f)) s->key = 0;
+        return s->key;
+    }
+    if (!left || !pending) {
+        s->ready = centre;
+        return 0;
+    }
+    if (!s->ready) {
+        s->ready = centre;
+        return 0;
+    }
+    if (click) s->key = 2;
+    else if (fabsf(x) > .7f && fabsf(x) > fabsf(y)) s->key = x < 0 ? -1 : 1;
+    else if (fabsf(y) > .6f) s->ready = false;
+    s->consumed = s->key != 0;
+    return s->key;
 }
 
 // Preserve the 60 Hz small-motion response over different frame rates.
@@ -118,4 +168,14 @@ static inline int vr_handle_pick(const bool near[2], const float distance2[2],
     bool left = near[0] && squeeze[0], right = near[1] && squeeze[1];
     if (left && right) return distance2[1] < distance2[0] ? 1 : 0;
     return left ? 0 : right ? 1 : -1;
+}
+
+// Capture a grip only on a successful grab. If the handle disappears,
+// wait for a real release before sending that grip to the game again.
+// An inactive or overlay-captured frame supplies synthetic zeroes.
+static inline void vr_handle_consume(bool consumed[2], int hand, const float grip[2], bool live) {
+    for (int h = 0; h < 2; h++) {
+        if (h == hand) consumed[h] = true;
+        else if (live && isfinite(grip[h]) && grip[h] < 0.20f) consumed[h] = false;
+    }
 }

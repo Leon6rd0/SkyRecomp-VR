@@ -52,6 +52,18 @@ bool vr_rig_hand_blocks(float orig[12], float repl[12]);  // (exec.c) this hand 
 // A controller's grip pose in the game world (row-major 3x4: x right, y up, -z forward; game units), as of the last
 // eye camera drawn with the real game camera (within 3 frames). side: 0 left, 1 right. Any thread.
 bool vr_rig_controller_pose(int side, float c[12]);
+
+// Contact is stricter than the cosmetic hand. The pose is in world space,
+// velocity in eye axes (m/s), timestamp in SDL nanoseconds.
+typedef struct {
+    float grip[12], velocity[3];
+    uint64_t ns;
+    unsigned epoch;
+    bool measured;
+} VrBladeSample;
+void vr_rig_set_blade(int64_t xr_time, uint64_t now, bool tracked, const float velocity[3]);
+bool vr_rig_blade_sample(uint64_t now, VrBladeSample *out);
+void vr_rig_break_swing(void);
 // Once per stereo frame: both eyes (pose, fov) -> the field of view the game culls with (vr_rig_cull_fov).
 void vr_rig_update_cull(const float reference[7], const float eye0[7], const float fov0[4], const float eye1[7],
                         const float fov1[4]);

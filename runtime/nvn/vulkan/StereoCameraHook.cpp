@@ -45,13 +45,13 @@ bool near(float v, float want, float tolerance) noexcept { return std::fabs(v - 
 
 bool StereoCameraHook::isSceneProjection(const float *u, std::size_t bytes) noexcept {
     if (!u || bytes < sizeof(CameraUbo)) return false;
+    // Reject orthographic UI, shadows and unrelated fragment uniforms before scanning the whole block.
+    if (!near(u[14], -1, 1e-3f) || !near(u[11], 1, 1e-3f) || !near(u[15], 0, 1e-5f)) return false;
     for (int i = 0; i < SKY_VR_CAMERA_FLOATS; i++)
         if (!std::isfinite(u[i])) return false;
-    // Perspective projection; orthographic UI / layout / shadow blocks fail on P[3][2] and P[3][3].
     return near(u[1], 0, 1e-5f) && near(u[3], 0, 1e-5f) && near(u[4], 0, 1e-5f) && near(u[7], 0, 1e-5f) &&
-           near(u[8], 0, 1e-5f) && near(u[9], 0, 1e-5f) && near(u[11], 1, 1e-3f) && near(u[12], 0, 1e-5f) &&
-           near(u[13], 0, 1e-5f) && near(u[14], -1, 1e-3f) && near(u[15], 0, 1e-5f) && u[0] > 0.1f && u[0] < 10.0f &&
-           std::fabs(u[5]) > 0.1f && std::fabs(u[5]) < 10.0f;
+           near(u[8], 0, 1e-5f) && near(u[9], 0, 1e-5f) && near(u[12], 0, 1e-5f) && near(u[13], 0, 1e-5f) &&
+           u[0] > 0.1f && u[0] < 10.0f && std::fabs(u[5]) > 0.1f && std::fabs(u[5]) < 10.0f;
 }
 
 bool StereoCameraHook::isSceneCamera(const float *u, std::size_t bytes) noexcept {
@@ -100,6 +100,24 @@ bool StereoCameraHook::eyeCamera(const CameraUbo &mono, const Pose &reference, c
 bool StereoCameraHook::withView(const CameraUbo &mono, const float gameView[12], const float view[12], const Fov &fov,
                                 float nearUnits, CameraUbo &out) noexcept {
     if (!isSceneProjection(reinterpret_cast<const float *>(&mono), sizeof mono) || !view || !gameView) return false;
+#ifdef __ANDROID__
+    // Adjacent draws usually share an eye and game camera. Only the folded projection is reusable.
+    // The model view in mono can change every draw, including at the same guest address.
+    struct ProjectionCache {
+        float projection[16], game[12], eye[12], folded[16];
+        Fov fov;
+        float nearUnits;
+        bool valid;
+    };
+    static thread_local ProjectionCache last{};
+    if (last.valid && last.nearUnits == nearUnits && !std::memcmp(&last.fov, &fov, sizeof fov) &&
+        !std::memcmp(last.projection, mono.projection, sizeof last.projection) &&
+        !std::memcmp(last.game, gameView, sizeof last.game) && !std::memcmp(last.eye, view, sizeof last.eye)) {
+        out = mono;
+        std::memcpy(out.projection, last.folded, sizeof last.folded);
+        return true;
+    }
+#endif
     for (int i = 0; i < 12; i++)
         if (!std::isfinite(view[i]) || !std::isfinite(gameView[i])) return false;
     const float l = std::tan(fov.left), r = std::tan(fov.right), d = std::tan(fov.down), u = std::tan(fov.up);
@@ -147,6 +165,16 @@ bool StereoCameraHook::withView(const CameraUbo &mono, const float gameView[12],
         }
     for (float v : result.projection)
         if (!std::isfinite(v)) return false;
+#ifdef __ANDROID__
+    // Populate only after all checks, before writing a possibly aliased output.
+    std::memcpy(last.projection, mono.projection, sizeof last.projection);
+    std::memcpy(last.game, gameView, sizeof last.game);
+    std::memcpy(last.eye, view, sizeof last.eye);
+    std::memcpy(last.folded, result.projection, sizeof last.folded);
+    last.fov = fov;
+    last.nearUnits = nearUnits;
+    last.valid = true;
+#endif
     out = result;
     return true;
 }
