@@ -63,7 +63,13 @@ click still goes to the game on release, and holding it opens settings. The door
 caught a handle, until released. See the [Quest campaign test plan (Chinese)](quest-campaign-qa.md).
 
 On Quest, the renderer tests verified rigid batches against each patched eye camera before descriptor allocation
-and vertex upload. See [Quest performance measurements](quest-performance.md) and the limits on occlusion.
+and vertex upload. An opaque triangle that already wrote depth in the current eye pass can also rule out
+a completely hidden batch. Each eye keeps its own projection and coverage. Selected triangle lists can reuse
+byte-identical vertices and a cached index buffer across the two replays. Disable the two optimizations independently
+with SKYRECOMP_QUEST_OCCLUSION=0 and SKYRECOMP_QUEST_INDEX=0. See [Quest performance measurements](quest-performance.md).
+
+On Android the Joy-Con pair stays selected while the OpenXR session is available, including standby. Automatic
+calibration waits for the gyro reset owner to exist before sending Y during a load.
 
 **VR Resolution** in VR Options controls the game's render resolution relative to OpenXR's recommended per-eye size.
 `1.0x` renders at the recommendation; values above it supersample for a sharper image at a substantial GPU cost.

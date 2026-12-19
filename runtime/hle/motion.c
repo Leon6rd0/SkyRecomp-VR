@@ -172,7 +172,14 @@ static bool auto_calibrating(void) {  // (the right Joy-Con points at the centre
 uint64_t motion_auto_buttons(void) {
     const uint32_t st = atomic_load(&cal_state);
     const uint64_t start = atomic_load(&cal_warm_start);
-    return cal_running() && st == 2 && start && cal_now() >= start + CAL_SETTLE_FRAMES ? 1u << 3 : 0;  // (Npad Y)
+    if (!cal_running() || st != 2 || !start || cal_now() < start + CAL_SETTLE_FRAMES) return 0;
+#ifdef __ANDROID__
+    // The 1.0.0 coordinator's direct gyro reset dereferences this owner.
+    // During a load the session can resume before the owner exists again.
+    if (g_is_skyward_100 && legacy_calibration_coordinator &&
+        !*(const volatile uint64_t *)(uintptr_t)(MAIN_BASE + 0x183ac40)) return 0;
+#endif
+    return 1u << 3;  // Npad Y
 }
 
 // TEMP (RE) SKYRECOMP_TEMP_MOTION_GATE=1: f_7000a17aa8 / f_7000a17be0 (player: "motion input active?") logged on change
@@ -214,7 +221,14 @@ void motion_vr_init(void) {
 // VR always plays with motion controls (user: button controls must not be an option in VR - they lose the
 // motion): the Joy-Con pair whenever VR is on, whatever was used last. g_vr_config.control_source (the old "VR
 // Control Source" choice) is no longer read.
-static int forced_mode(void) { return vr_running() ? 1 : -1; }
+static int forced_mode(void) {
+#ifdef __ANDROID__
+    // Standby ends frame delivery but keeps the OpenXR session. Swapping
+    // controller styles here can restart calibration while the HUD unloads.
+    if (vr_available()) return 1;
+#endif
+    return vr_running() ? 1 : -1;
+}
 
 bool motion_joycon_mode(void) {
     static int override = -2, last = -1;

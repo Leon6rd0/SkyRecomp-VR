@@ -26,6 +26,12 @@
 #include "../../vr/vr_rig.h"
 #include "../../vr/vr_arms.h"
 #include "../../vr/vr_visibility.h"
+#ifdef __ANDROID__
+#include "../../vr/vr_occlusion.h"
+static OcList oc_eye;
+static OcHints oc_hints[2048];
+static uint64_t oc_skips[2];
+#endif
 #include "multiview.h"
 #include "../paint_filter.h"
 #include "../output_scale.h"
@@ -999,6 +1005,12 @@ const char *renderer_stats(void) {
             (unsigned long long)stat_clip_vertices[0], (unsigned long long)stat_clip_vertices[1]);
     }
     stat_clipped[0] = stat_clipped[1] = stat_clip_vertices[0] = stat_clip_vertices[1] = 0;
+#ifdef __ANDROID__
+    if (prof && (oc_skips[0] || oc_skips[1]))
+        LOG("[vk] occluded batches: %llu/%llu (left/right)\n",
+            (unsigned long long)oc_skips[0], (unsigned long long)oc_skips[1]);
+    oc_skips[0] = oc_skips[1] = 0;
+#endif
     stat_vr_shared_lists = 0;
     stat_mv_passes = stat_mv_draws = stat_mv_skipped = 0;
     return stats_text;
@@ -1245,6 +1257,9 @@ static void vk_end_pass_at(int line) {
     if (line >= 0) g_outside_work = true;  // (-1: begin_pass / pass_sample_hazard - nothing recorded in between)
     if (!in_pass) return;
     if (prof && line >= 0 && line < 8192) prof_end_line[line]++;
+#ifdef __ANDROID__
+    oc_eye.count = 0;
+#endif
     vkCmdEndRendering(vk_cmd());
     if (pass_labelled) { vk_label_end(vk_cmd()); pass_labelled = false; }
     in_pass = false;
@@ -1945,6 +1960,9 @@ static void hidden_mask(float dval) {
 static void clear(int index, int kind, const void *color, uint32_t mask, bool depth, float dval, bool stencil, uint32_t sval,
                   uint32_t smask) {
     if (mv_skip()) return;  // (VR multiview: eye 0's pass cleared both eyes)
+#ifdef __ANDROID__
+    if (depth) oc_eye.count = 0;
+#endif
     const bool simple = (index < 0 || (mask & 0xF) == 0xF) && (!stencil || (smask & 0xFF) == 0xFF);
     VkClearAttachment initial = {0};
     bool fold = false;
@@ -2027,6 +2045,7 @@ typedef struct {
     VkDescriptorSetLayout set_layout[2];
     VkPipelineLayout layout;
     bool vs_uses_vid;
+    bool allow_index;
     bool rigid_clip;  // verified position transform, eligible for per-eye culling
     bool mv;  // (VR multiview: both eyes, multiview.c)
     bool inline_build;  // first wanted by a draw that waits (draw_must_wait): translate and compile right away
@@ -2115,6 +2134,10 @@ static void translate_program(void *arg) {
     }
 #endif
     p->vs_uses_vid = strstr(p->vi->msl, "gl_VertexIndex") != NULL;
+#ifdef __ANDROID__
+    p->allow_index = !p->vs_uses_vid && !strstr(p->vi->msl, "gl_BaseVertex") &&
+                     !strstr(p->vi->msl, "gl_Subgroup") && !strstr(p->vi->msl, "subgroup");
+#endif
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
     if (p->inline_build) compile_program(p);
@@ -3626,12 +3649,179 @@ static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
     return true;
 }
 
+#ifdef __ANDROID__
+#include "mesh_index.h"
+
+// Keep immutable vertex data and its index list together. These banks are
+// never written while a submitted or pending draw can still refer to them.
+enum { MI_BANKS = 16, MI_BYTES = 2 << 20, MI_SLOTS = 4096 };
+typedef struct {
+    uint64_t addr, retry, frame;
+    uint32_t count, stride, gen, offset, saved, list;
+    const void *rec;
+} MeshEntry;
+typedef struct { uint64_t seq, last; uint32_t gen, used; } MeshBank;
+static struct {
+    VkBuffer buf;
+    VmaAllocation mem;
+    uint8_t *data;
+    bool failed;
+    MeshBank banks[MI_BANKS];
+    MeshEntry entries[MI_SLOTS];
+    uint16_t table[MESH_INDEX_BUCKETS];
+    uint64_t frame;
+    uint32_t built;
+} meshes;
+
+static bool mesh_init(void) {
+    if (meshes.data) return true;
+    if (meshes.failed) return false;
+    const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = MI_BANKS * MI_BYTES,
+        .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT};
+    const VmaAllocationCreateInfo ai = {.usage = VMA_MEMORY_USAGE_AUTO,
+        .requiredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        .flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT};
+    VmaAllocationInfo info;
+    if (vmaCreateBuffer(g_vk.vma, &bi, &ai, &meshes.buf, &meshes.mem, &info) != VK_SUCCESS) {
+        meshes.failed = true;
+        LOG("[vk] no coherent cached mesh buffer, use ordinary uploads\n");
+        return false;
+    }
+    meshes.data = info.pMappedData;
+    return true;
+}
+
+static int mesh_reserve(uint32_t bytes, uint64_t frame) {
+    int oldest = -1;
+    for (int i = 0; i < MI_BANKS; i++) {
+        MeshBank *b = &meshes.banks[i];
+        if (b->used + bytes <= MI_BYTES) {
+            if (!b->gen) b->gen = 1;
+            return i;
+        }
+        if (b->last + 4 < frame && (oldest < 0 || b->seq < meshes.banks[oldest].seq)) oldest = i;
+    }
+    if (oldest < 0 || meshes.banks[oldest].seq > vk_completed_seq()) return -1;
+    MeshBank *b = &meshes.banks[oldest];
+    b->used = 0;
+    b->gen++;
+    return oldest;
+}
+
+static bool mesh_layout(const PipeKey *p) {
+    if (p->used_streams != 1 || p->divisor[0] || !p->attr_mask ||
+        (p->stride[0] != 36 && p->stride[0] != 40)) return false;
+    for (uint32_t a = p->attr_mask; a; a &= a - 1) {
+        const int i = __builtin_ctz(a);
+        uint32_t size;
+        switch (p->attr_fmt[i]) {
+        case VK_FORMAT_R32G32B32_SFLOAT: size = 12; break;
+        case VK_FORMAT_R32G32_SFLOAT: size = 8; break;
+        case VK_FORMAT_R32_UINT:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R16G16_SFLOAT: size = 4; break;
+        default: return false;
+        }
+        if (p->attr_bind[i] || p->attr_off[i] > p->stride[0] - size) return false;
+    }
+    return true;
+}
+
+static bool mesh_list_clean(void);
+
+static bool mesh_lookup(const PipeKey *p, Range v, uint32_t count, VkSpan *vertex, VkSpan *index) {
+    const uint64_t frame = renderer_present_count();
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_INDEX");
+        enabled = !e || strcmp(e, "0");
+    }
+    if (!enabled) return false;
+    if (!v.addr || count < 48 || count > MESH_INDEX_MAX || count % 3 || !mesh_layout(p) ||
+        !gmem_disabled() || !mesh_init()) return false;
+    const uint32_t stride = p->stride[0], bytes = count * stride;
+    if (bytes > v.size || v.addr > UINT64_MAX - bytes) return false;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)v.addr;
+    if (frame != meshes.frame) {
+        meshes.frame = frame;
+        meshes.built = 0;
+    }
+    const uint64_t h = v.addr * 0x9e3779b97f4a7c15ull ^ (count * 0x85ebca6bu) ^ stride;
+    uint32_t slot = (uint32_t)(h ^ (h >> 32)) & (MI_SLOTS - 1);
+    MeshEntry *hit = NULL, *free_slot = NULL;
+    for (int n = 0; n < 8; n++, slot = (slot + 1) & (MI_SLOTS - 1)) {
+        MeshEntry *e = &meshes.entries[slot];
+        if (!e->gen || e->gen != meshes.banks[e->offset / MI_BYTES].gen) {
+            if (!free_slot) free_slot = e;
+            if (!e->gen) break;
+        } else if (e->addr == v.addr && e->count == count && e->stride == stride) {
+            hit = e;
+            break;
+        }
+    }
+    if (hit) {
+        if (hit->retry > frame) return false;
+        // The right eye may borrow the exact left draw's validated bytes
+        // only for this read-only list. All other hits verify every byte.
+        const bool shared = eye_memo_mode >= 2 && eye_memo_rec && hit->rec == eye_memo_rec &&
+                            hit->list == eye_memo_list && hit->frame == frame && mesh_list_clean();
+        if (!shared) {
+            if (memcmp(meshes.data + hit->offset, src, bytes)) {
+                // A frequently modified buffer is better served by the regular uploader.
+                if (!hit->retry) { hit->retry = frame + 24; return false; }
+                free_slot = hit;
+                hit = NULL;
+            }
+        }
+    }
+    if (!hit) {
+        const uint32_t space = (bytes + 2 * count + 63u) & ~63u;
+        // Bound cold builds per frame. A single large mesh may use the
+        // entire budget. Everything else uses the normal upload path.
+        if (!free_slot || (meshes.built && meshes.built + space > 512 * 1024)) return false;
+        int i = mesh_reserve(space, frame);
+        if (i < 0) return false;
+        MeshBank *b = &meshes.banks[i];
+        const uint32_t offset = i * MI_BYTES + b->used;
+        b->used += space;
+        meshes.built += space;
+        uint8_t *dst = meshes.data + offset;
+        memcpy(dst, src, bytes);
+        uint32_t saved = mesh_index_build(dst, stride, count, (uint16_t *)(dst + bytes), meshes.table);
+        hit = free_slot;
+        *hit = (MeshEntry){.addr = v.addr, .count = count, .stride = stride, .gen = b->gen, .offset = offset, .saved = saved};
+    }
+    hit->retry = 0;
+    hit->frame = frame;
+    if (eye_memo_mode == 1) {
+        hit->rec = eye_memo_rec;
+        hit->list = eye_memo_list;
+    } else hit->rec = NULL;
+    MeshBank *bank = &meshes.banks[hit->offset / MI_BYTES];
+    bank->seq = vk_pending_seq();
+    bank->last = frame;
+    *vertex = (VkSpan){meshes.buf, hit->offset, meshes.data + hit->offset};
+    if (hit->saved >= count / 8) {
+        *index = (VkSpan){meshes.buf, hit->offset + bytes, meshes.data + hit->offset + bytes};
+    }
+    return true;
+}
+#endif
+
 static int g_cs_n;  // (compute program table below)
 
 // In-place reboot (device.c backend_reset; GPU idle): drop what is keyed by guest addresses - programs by code
 // address (the old Prog / Pipe objects are leaked, so pipeline keys holding their pointers can't collide), compute
 // programs, shared copies - and the heap imports (whole and chunks): their pages are replaced (re-imported on first use).
 void vk_exec_reset(void) {
+#ifdef __ANDROID__
+    if (meshes.buf) vmaDestroyBuffer(g_vk.vma, meshes.buf, meshes.mem);
+    memset(&meshes, 0, sizeof meshes);
+    oc_eye.count = 0;
+    memset(oc_hints, 0, sizeof oc_hints);
+#endif
     memset(prog_tab, 0, sizeof prog_tab);
     memset(pipe_tab, 0, sizeof pipe_tab);
     g_cs_n = 0;
@@ -5073,6 +5263,12 @@ static void draw_(CmdRec *r, bool indexed) {
         if (st.ubuf[0][5].addr) widescreen_scene_ubo((const float *)(uintptr_t)st.ubuf[0][5].addr, st.ubuf[0][5].size);
     }
 #ifdef __ANDROID__
+    bool oc_ok = false;
+    static int oc_active = -1;
+    if (oc_active < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_OCCLUSION");
+        oc_active = !e || strcmp(e, "0");
+    }
     // Rigid scene batches only. Leave all other paths, including skinning,
     // instancing, HUD, mirrors, storage writes and multiview, untouched.
     if (pr->rigid_clip && !mv && !indexed && !arm_count && !g_hud_candidate && !g_aim_draw &&
@@ -5087,12 +5283,27 @@ static void draw_(CmdRec *r, bool indexed) {
         const float *source = (const float *)(uintptr_t)cam.addr;
         if (vr_patch_scene_ubo(vk_vr_eye(), prepared_camera, source, cam.size)) {
             prepared_source = source;
+            if (!vk_vr_eye()) g_stereo_camera_patched = true;
             float orig[12], repl[12];
-            if (!vr_rig_hand_blocks(orig, repl) &&
-                vr_mesh_outside(prepared_camera, (const void *)(uintptr_t)v.addr, v.size, (uint32_t)r->x[2])) {
+            const bool world = !vr_rig_hand_blocks(orig, repl);
+            if (world && vr_mesh_outside(prepared_camera, (const void *)(uintptr_t)v.addr, v.size, (uint32_t)r->x[2])) {
                 const unsigned eye = vk_vr_eye() & 1;
                 stat_clipped[eye]++;
                 stat_clip_vertices[eye] += r->x[2];
+                stat_skipped++;
+                return;
+            }
+            extern float widescreen_effect_stretch(uint64_t fs_hash);
+            oc_ok = world && oc_active && !g_is_las && vkey.flip_y && !vkey.depth_minus_one &&
+                widescreen_effect_stretch(g_cur_fs_hash) == 1.0f && st.ds[0] && st.ds[2] == 7 && !pr->fi->writes_depth &&
+                !(st.poly[3] & 4) && st.poly[2] != 1 && !vkey.flip_x && st.depth_range[0][0] == 0 &&
+                st.depth_range[0][1] == 1 && st.viewport[0][0] == 0 && st.viewport[0][1] == 0 &&
+                st.viewport[0][2] == st.rt.color[0]->width && st.viewport[0][3] == st.rt.color[0]->height;
+            if (oc_ok && oc_eye.count && in_pass && !st.rt_dirty && !pass_mv &&
+                !memcmp(&pass_rt, &st.rt, sizeof st.rt) && !pass_bounds_on && !pass_mask_injected &&
+                st.viewport[0][2]*pass_sx == pass_w && st.viewport[0][3]*pass_sy == pass_h &&
+                oc_hidden(&oc_eye, prepared_camera, (const void *)(uintptr_t)v.addr, v.size, (uint32_t)r->x[2])) {
+                oc_skips[vk_vr_eye() & 1]++;
                 stat_skipped++;
                 return;
             }
@@ -5485,6 +5696,19 @@ static void draw_(CmdRec *r, bool indexed) {
             if (base_vertex > 0) max_index += (uint32_t)base_vertex;
         }
     }
+#ifdef __ANDROID__
+    VkSpan mesh = {0};
+    if (!use_index && mode == 4 && !mv && !arm_count && !first && !base_inst && inst == 1 &&
+        !r->x[1] && r->x[2] == count && !r->x[3] && r->x[4] <= 1 &&
+        pr->allow_index && !pr->vi->uses_gmem && !pr->fi->uses_gmem &&
+        !pr->vi->uses_gmem_store && !pr->fi->uses_gmem_store && !g_hud_candidate &&
+        !g_aim_draw && !g_draw_screen_composite && !g_mirror_w && vr_stereo_active() &&
+        mesh_lookup(&k, st.vbuf[0], count, &mesh, &ib) && ib.buf) {
+        use_index = true;
+        itype_vk = VK_INDEX_TYPE_UINT16;
+        icount = count;
+    }
+#endif
     if (use_index && ss_need(SS_IB, ss.ib == ib.buf && ss.io == ib.off && ss.it == itype_vk)) {
         ss.ib = ib.buf; ss.io = ib.off; ss.it = itype_vk;
         vkCmdBindIndexBuffer(cb, ib.buf, ib.off, itype_vk);
@@ -5494,6 +5718,11 @@ static void draw_(CmdRec *r, bool indexed) {
     for (int s = 0; s < 17; s++) {
         if (!(k.used_streams & (1u << s))) continue;
         VkSpan sp;
+#ifdef __ANDROID__
+        if (s == 0 && mesh.buf) {
+            sp = mesh;
+        } else
+#endif
         if (s == 0 && arm_count) {
             sp = vk_transient_copy(arm_vertices, arm_count * sizeof *arm_vertices, 16);
         } else if (s == ZERO_BINDING) {
@@ -5565,6 +5794,23 @@ static void draw_(CmdRec *r, bool indexed) {
         if (!use_index) vkCmdDraw(cb, count, run_n[ri], first, base_inst + run_at[ri]);
         else vkCmdDrawIndexed(cb, icount, run_n[ri], 0, base_vertex, base_inst + run_at[ri]);
     }
+#ifdef __ANDROID__
+    // Only already submitted geometry can contribute. A GEQUAL depth write
+    // can preserve or increase the lower bound even when the sample fails.
+    if (dw && dop != VK_COMPARE_OP_GREATER_OR_EQUAL && dop != VK_COMPARE_OP_GREATER)
+        oc_eye.count = 0;
+    if (oc_ok && dw && nruns && pass_samples == 1 && pass_w >= 1024 && pass_h >= 1024 &&
+        !pass_mask_injected && !pass_bounds_on && !flipw && !st.poly[1] && (cull == 0 || cull == 2) &&
+        !pr->fi->uses_discard && !fkey.alpha_func && !k.a2c &&
+        ss.sc.offset.x == 0 && ss.sc.offset.y == 0 && ss.sc.extent.width == pass_w && ss.sc.extent.height == pass_h &&
+        ss.vp.x == 0 && ss.vp.y == pass_h && ss.vp.width == pass_w && ss.vp.height == -(float)pass_h) {
+        const Range v = st.vbuf[0];
+        const uint64_t key = v.addr * 0x9e3779b97f4a7c15ull ^ count;
+        const unsigned idx = ((unsigned)(key >> 32) ^ count) & 1023;
+        oc_add(&oc_eye, &oc_hints[idx*2+(vk_vr_eye() & 1)], prepared_camera, (const void *)(uintptr_t)v.addr,
+               v.size, count, cull == 2);
+    }
+#endif
     stat_draws++;
     cum_draws++;
     if (g_gpuprof_frame && gp_n) {
@@ -5630,6 +5876,10 @@ static struct {
     uint8_t *bytes;
     uint64_t used, bytes_cap;
 } stereo;
+
+#ifdef __ANDROID__
+static bool mesh_list_clean(void) { return stereo.n == 0; }
+#endif
 
 static uint64_t stereo_save(uint64_t addr, uint64_t size) {
     if (stereo.used + size > stereo.bytes_cap) {

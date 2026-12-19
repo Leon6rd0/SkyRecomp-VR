@@ -12,10 +12,14 @@ bool vr_joycon_sensor(int device, VrJoyConSensor *out) {
     *out = hands[device];
     return true;
 }
-bool vr_running(void) { return true; }
+static bool session_running = true, session_available;
+bool vr_running(void) { return session_running; }
+bool vr_available(void) { return session_available; }
 bool vr_requested(void) { return false; } // no startup calibration
 uint64_t rt_frame_period_ns(void) { return 16666667; }
-uint64_t renderer_present_count(void) { return 0; }
+static uint64_t test_frame;
+bool g_is_skyward_100;
+uint64_t renderer_present_count(void) { return test_frame; }
 void input_controller_style_changed(void) {}
 void vr_pointer_direction(float u, float v, float out[9]) { (void)u; (void)v; (void)out; }
 GuestFn dispatch_lookup(uint64_t addr) { (void)addr; return NULL; }
@@ -67,6 +71,33 @@ static void overlay(void) {
 }
 
 int main(void) {
+    assert(forced_mode() == 1);
+    session_running = false;
+    session_available = true;
+#ifdef __ANDROID__
+    assert(forced_mode() == 1);
+#else
+    assert(forced_mode() == -1);
+#endif
+    session_available = false;
+    assert(forced_mode() == -1);
+    session_running = true;
+    assert(forced_mode() == 1);
+    // Only the active, settled calibration can inject a confirmation.
+    atomic_store(&cal_in_run,true);
+    atomic_store(&cal_state,2);
+    atomic_store(&cal_last_call,45);
+    atomic_store(&cal_warm_start,1);
+    atomic_store(&cal_run_start,1);
+    test_frame=44;
+    assert(motion_auto_buttons()==0);
+    test_frame=45;
+    assert(motion_auto_buttons()==8);
+    test_frame=47;
+    assert(motion_auto_buttons()==0);
+    atomic_store(&cal_in_run,false);
+    atomic_store(&cal_state,0);
+    test_frame=0;
     // a quarter turn about z (90 degrees / s for 1 s, 100 steps)
     float q[4] = {0, 0, 0, 1}, w[3] = {0, 0, 0.25f}, d[9];
     for (int i = 0; i < 100; i++) motion_integrate(q, w, 0.01f);
