@@ -164,27 +164,53 @@ static void grip_ownership(void) {
     }
 }
 
+static void handoff(void) {
+    VrWalkHandoff walk = {0};
+    assert(!vr_walk_held(&walk, true, false, 0, 1));
+    assert(!vr_walk_held(&walk, true, true, 0, 1));
+    assert(!vr_walk_held(&walk, true, true, 1, 0));
+    assert(vr_walk_held(&walk, true, false, 1, 0));
+    assert(vr_walk_held(&walk, true, false, 0, -1));
+    assert(!vr_walk_held(&walk, true, false, .02f, 0));
+    assert(!vr_walk_held(&walk, true, false, 0, 1));
+    assert(!vr_walk_held(&walk, true, true, 0, 1));
+    assert(!vr_walk_held(&walk, false, false, 0, 1));
+
+    VrShortcut view = {0};
+    assert(!vr_shortcut_step(&view, true, false, false, false, 0, 0, true));
+    assert(!vr_shortcut_step(&view, true, false, false, false, 0, -1, true)); // call bird
+    assert(!vr_shortcut_step(&view, true, true, true, false, 0, -1, true)); // down first
+    assert(!vr_shortcut_step(&view, true, true, true, false, 0, 0, true));
+    assert(vr_shortcut_step(&view, true, true, true, false, 0, -.75f, true) == 3);
+    for (int i = 0; i < 15; ++i)
+        assert(!vr_shortcut_step(&view, true, true, false, false, 0, -1, true) && view.consumed);
+    assert(!vr_shortcut_step(&view, true, false, false, false, 0, -1, true) && view.consumed);
+    assert(!vr_shortcut_step(&view, true, false, false, false, 0, 0, true) && !view.consumed);
+    assert(!vr_shortcut_step(&view, true, true, true, false, 0, -1, false) && !view.consumed);
+}
+
 static void shortcuts(void) {
     VrShortcut s = {0};
     for (int i = -1; i <= 1; ++i) {
         const int want = i ? i : 2;
-        assert(!vr_shortcut_step(&s, true, false, false, false, 0, 0));
-        assert(!vr_shortcut_step(&s, true, true, true, false, 0, 0));
-        assert(vr_shortcut_step(&s, true, true, true, !i, i, 0) == want && s.consumed);
-        assert(vr_shortcut_step(&s, true, true, false, !i, i, 0) == want);
-        assert(!vr_shortcut_step(&s, true, false, false, !i, i, 0) && s.consumed);
-        assert(!vr_shortcut_step(&s, true, false, false, false, 0, 0) && !s.consumed);
+        assert(!vr_shortcut_step(&s, true, false, false, false, 0, 0, false));
+        assert(!vr_shortcut_step(&s, true, true, true, false, 0, 0, false));
+        assert(vr_shortcut_step(&s, true, true, true, !i, i, 0, false) == want && s.consumed);
+        assert(vr_shortcut_step(&s, true, true, false, !i, i, 0, false) == want);
+        assert(!vr_shortcut_step(&s, true, false, false, !i, i, 0, false) && s.consumed);
+        assert(!vr_shortcut_step(&s, true, false, false, false, 0, 0, false) && !s.consumed);
     }
-    vr_shortcut_step(&s, true, false, false, false, 1, 0);
-    assert(!vr_shortcut_step(&s, true, true, true, false, 1, 0)); // turning first
-    vr_shortcut_step(&s, true, true, true, false, 0, 0);
-    assert(vr_shortcut_step(&s, true, true, true, true, 0, 0) == 2);
-    assert(!vr_shortcut_step(&s, false, true, true, true, 0, 0) && !s.consumed); // focus loss
-    assert(!vr_shortcut_step(&s, true, true, true, true, 0, 0));
+    vr_shortcut_step(&s, true, false, false, false, 1, 0, false);
+    assert(!vr_shortcut_step(&s, true, true, true, false, 1, 0, false)); // turning first
+    vr_shortcut_step(&s, true, true, true, false, 0, 0, false);
+    assert(vr_shortcut_step(&s, true, true, true, true, 0, 0, false) == 2);
+    assert(!vr_shortcut_step(&s, false, true, true, true, 0, 0, false) && !s.consumed); // focus loss
+    assert(!vr_shortcut_step(&s, true, true, true, true, 0, 0, false));
 }
 
 int main(void) {
     stick();
+    handoff();
     shortcuts();
     theatre_routing();
     menu();

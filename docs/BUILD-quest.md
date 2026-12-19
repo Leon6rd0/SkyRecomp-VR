@@ -305,6 +305,11 @@ a horizontal flick turns once in snap mode. Recenter the stick before
 turning again. Up and down select the D-pad without turning. Smooth
 turning remains available in VR Options.
 
+For a temporary third-person camera during first-person play, hold
+the left stick click and push the right stick down within 0.6 seconds.
+Release and centre both controls. Repeat to return to automatic camera
+selection. Let the left stick centre after a sequence before moving again.
+
 Hold the left stick click for 0.6 seconds to toggle settings. Lightly
 squeeze either trigger to point, then press past 55% to click. Keep
 holding to drag. Release below 35% before clicking again. The settings
@@ -324,6 +329,17 @@ Run the portable interaction checks from the project root.
 clang -std=c11 -O2 -Iruntime/vr tools/test_vr_interaction.c -lm -o /tmp/test_interaction
 /tmp/test_interaction
 ```
+
+On a Linux host with Clang, run the extended regression suite without a
+headset or game files. It covers the camera, arm visibility, item and
+sword input, display timing, vertex translation and stereo geometry.
+Use `SANITIZE=1` to enable AddressSanitizer and UndefinedBehaviorSanitizer.
+
+```sh
+bash tools/check_quest_runtime.sh
+```
+
+For in-game verification, follow the [campaign checks](quest-campaign-qa.md).
 
 ### Stability checks
 

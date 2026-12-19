@@ -25,11 +25,15 @@ bool game_camera_view(float view[12]);  // runtime/hle/player.c: the game camera
 #endif
 
 // 1st person: geometry nearer than this is clipped (Link's own head around the eyes). SKYRECOMP_VR_NEAR overrides.
-// 1st person -> theatre (3rd-person view) when the game camera is farther than this from Link's eye point, back
-// below THEATRE_LEAVE. Walking, the camera trails Link by ~400 units.
+// A normal follow camera trails the player by about 400 units. At load the
+// actor position may already be valid while an establishing shot is playing.
 #define THEATRE_ENTER 1500.0f
-#define THEATRE_LEAVE 1000.0f
-#define THEATRE_FRAMES 20  // frames the camera must stay far before switching
+#define THEATRE_LEAVE 750.0f
+#define THEATRE_FRAMES 5
+#define THEATRE_RETURN 9
+#define OPENING_ENTER 580.0f
+#define OPENING_LEAVE 500.0f
+#define OPENING_RETURN 36
 // A skinned draw is Link's when one of its bones lies this close to his eye point (measured: a few units standing,
 // up to ~100 swimming / jumping, where the eye point stays at floor + 150; other characters' nearest bones stayed
 // 150+ away).
@@ -61,6 +65,12 @@ bool game_camera_view(float view[12]);  // runtime/hle/player.c: the game camera
 #define SWIM_EYE_ABOVE_FEET 153.0f
 #define SWIM_STILL_FRAMES 10
 #define SWIM_EYE_RAISE 12.0f
+// Surface poses reach 196. Require a confirmed float before interpreting a larger gap as a dive.
+#define DIVE_ENTER 225.0f
+#define DIVE_LEAVE 200.0f
+#define DIVE_CONFIRM_FRAMES 3
+#define DIVE_ENTER_FRAMES 3
+#define DIVE_LEAVE_FRAMES 4
 
 // ================================================================== math
 typedef struct { float x, y, z, w; } Quat;
@@ -155,6 +165,7 @@ float vr_rig_camera_yaw(const float v[12]) { return atan2f(-v[8], -v[10]); }
 // ================================================================== state
 // Renderer thread: everything but the values the game thread reads (atomics).
 VrRigShared g_rig;
+static bool g_manual_theatre;  // renderer thread only, never written to the settings file
 static bool g_yaw_set;          // one stable world heading until a deliberate reset
 static float g_yaw;             // 1st person anchor facing (where the game camera looked on entry)
 static float g_swim_raise;      // current eye height added to the eye point (swimming), eased
@@ -203,7 +214,14 @@ static float near_units(void) {  // (SKYRECOMP_VR_NEAR overrides the setting)
 
 void vr_rig_recenter(void) { g_yaw_set = false; vr_rig_break_swing(); }
 
+bool vr_rig_toggle_theatre(void) {
+    if (g_vr_config.view_mode != 1) return false;
+    g_manual_theatre = !g_manual_theatre;
+    return g_manual_theatre;
+}
+
 void vr_rig_toggle_view(void) {
+    g_manual_theatre = false;
     vr_rig_break_swing();
     g_vr_config.view_mode = g_vr_config.view_mode ? 0 : 1;
     g_yaw_set = false;
@@ -224,6 +242,49 @@ static bool g_scripted;  // (vr_rig_begin_frame) his head has left the eye point
 static uint64_t g_body_at_eye;  // (present count + 1 when his body was last drawn around the eye point)
 bool vr_rig_settling(void) { return g_settling; }
 bool vr_rig_game_hand(int side, float w[3]);
+
+// The game eye stays at the surface during a dive. Follow the game's camera only after seeing
+// Link's body at the surface, never on a large eye/feet gap alone (a fall, a load or a cutscene).
+// Check the depth even in third person, when no first-person body draws are available.
+typedef struct {
+    float level;
+    int still, surface, deep, shallow, missing;
+    bool diving;
+} SwimState;
+static SwimState swim;
+
+static bool swim_clearance(bool eligible, bool fresh, float y) {
+    g_water = false;
+    float feet;
+    if (!eligible || !fresh || !player_feet_y(&feet)) {
+        swim.deep = swim.shallow = 0;
+        if (!eligible || !swim.diving || ++swim.missing > 6) swim = (SwimState){0};
+        return false;
+    }
+    swim.missing = 0;
+    if (y != swim.level) swim = (SwimState){.level = y};
+    else if (swim.still < SWIM_STILL_FRAMES) swim.still++;
+
+    const float gap = y - feet;
+    g_water = swim.still >= SWIM_STILL_FRAMES && gap > SWIM_EYE_ABOVE_FEET;
+    const bool swimming = g_water && g_water_hits_before > 0;
+    const bool was_diving = swim.diving;
+    if (swim.diving) {
+        swim.shallow = gap < DIVE_LEAVE ? swim.shallow + 1 : 0;
+        if (swim.shallow >= DIVE_LEAVE_FRAMES) swim.diving = false;
+    } else {
+        if (swim.surface < DIVE_CONFIRM_FRAMES)
+            swim.surface = swimming && gap < DIVE_LEAVE ? swim.surface + 1 : 0;
+        swim.deep = swim.surface >= DIVE_CONFIRM_FRAMES && gap > DIVE_ENTER ? swim.deep + 1 : 0;
+        if (swim.deep >= DIVE_ENTER_FRAMES) {
+            swim.diving = true;
+            swim.shallow = 0;
+        }
+    }
+    if (!swim.diving && !g_water) swim.surface = 0;
+    // Returning to the surface must restore clearance on the very first frame, before the body draw.
+    return swimming || (was_diving && g_water);
+}
 
 void vr_rig_begin_frame(void) {
     g_water_hits_before = g_water_hits_now;
@@ -261,7 +322,10 @@ void vr_rig_begin_frame(void) {
     // Theatre: 1st person drops to the 3rd-person view while the game camera is far from Link's eye point. Link's
     // eye point stops updating while he rides his Loftwing, and cinematic cameras frame scenes from far away; the
     // view comes back once the camera follows Link again. Hysteresis keeps it from flickering at the edge.
-    static bool theatre;
+    static bool wide;
+    static int far_frames, near_frames;
+    static float near_distance, near_direction[3];
+    static bool near_provisional;
     float camera_distance = -1;
     // Animation can briefly invalidate the player sample. Hold the last world
     // position, still applying each eye's live orientation and translation.
@@ -273,7 +337,7 @@ void vr_rig_begin_frame(void) {
     if (fresh) {
         memcpy(last_pos, pos, sizeof pos);
         lost = 0;
-    } else if (first && g_rig.mode == 1 && lost < 6) {
+    } else if (first && (g_rig.mode == 1 || swim.diving || wide || g_manual_theatre) && lost < 6) {
         memcpy(pos, last_pos, sizeof pos);
         have_eye = true;
         lost++;
@@ -309,7 +373,6 @@ void vr_rig_begin_frame(void) {
             }
         }
     }
-    static int far_frames;
     if (fresh && scene) {
         const float *v = scene;
         float d2 = 0;
@@ -318,11 +381,47 @@ void vr_rig_begin_frame(void) {
             d2 += (c - pos[i]) * (c - pos[i]);
         }
         camera_distance = sqrtf(d2);
-        far_frames = camera_distance > THEATRE_ENTER ? far_frames + 1 : 0;
-        if (far_frames >= THEATRE_FRAMES) theatre = true;
-        else if (camera_distance < THEATRE_LEAVE) theatre = false;
+        bool provisional = false;
+#if !defined(__APPLE__)
+        extern bool player_eye_provisional(void);
+        provisional = player_eye_provisional();
+#endif
+        // During a real-time intro the game can cut back to the actor
+        // briefly before the camera pulls away again. Wait for a sustained
+        // return to follow distance. A normal idle load must still reach FP.
+        if (!wide) {
+            const bool far = camera_distance > (provisional ? OPENING_ENTER : THEATRE_ENTER);
+            far_frames = far ? far_frames + 1 : 0;
+            if (far_frames >= THEATRE_FRAMES) wide = true, near_frames = 0;
+        } else {
+            const bool close = camera_distance < (provisional ? OPENING_LEAVE : THEATRE_LEAVE);
+            // A dolly can spend over a second close to the player. With
+            // only the fallback eye, require the full close window to stay
+            // near a fixed distance and direction, not just slow each frame.
+            if (!close || provisional != near_provisional) near_frames = 0;
+            if (close) {
+                if (provisional && near_frames) {
+                    if (fabsf(camera_distance - near_distance) > 1.0f) near_frames = 0;
+                    for (int i = 0; i < 3; ++i)
+                        if (fabsf(v[8+i] - near_direction[i]) > .002f) near_frames = 0;
+                }
+                if (!near_frames) {
+                    near_distance = camera_distance;
+                    memcpy(near_direction, v + 8, sizeof near_direction);
+                }
+                ++near_frames;
+            }
+            near_provisional = provisional;
+            if (near_frames >= (provisional ? OPENING_RETURN : THEATRE_RETURN))
+                wide = false, far_frames = 0;
+        }
+    } else if (!have_eye) {
+        wide = g_manual_theatre = false;
+        far_frames = near_frames = 0;
+    } else {
+        far_frames = near_frames = 0;
     }
-    if (!have_eye) theatre = false, far_frames = 0;
+    bool theatre = wide || g_manual_theatre;
     // The game's own camera, as theatre, while it shows what 1st person can't (runtime/hle/player.c); 1st person again
     // after:
     //  - the Beetle in flight: its camera follows it - until it is caught (SKYRECOMP_VR_BEETLE_FP=1 stays in 1st person);
@@ -349,12 +448,8 @@ void vr_rig_begin_frame(void) {
                               : (beetle ? "the Beetle launched" : "the Beetle caught"),
                     beetle ? "the game's camera" : "1st person again");
         was = beetle;
-        static bool beetle_theatre;  // (leaving: back to 1st person unless the camera is far for its own reasons)
-        if (beetle) theatre = true, beetle_theatre = true;
-        else if (beetle_theatre) {
-            if (camera_distance < THEATRE_ENTER) theatre = false;
-            beetle_theatre = false;
-        }
+        // A catch or closed puzzle cannot cancel an unrelated cinematic.
+        theatre = theatre || beetle;
     }
     {   // (spawn settling, above)
         extern uint64_t renderer_present_count(void);
@@ -366,14 +461,20 @@ void vr_rig_begin_frame(void) {
             settled = ++since >= SETTLE_MAX || found >= SETTLE_FRAMES;
         }
         had_eye = have_eye;
-        g_settling = have_eye && !settled;
+        // Third person does not need a settled eye. It also draws the whole
+        // character, so first-person body recognition cannot finish there.
+        g_settling = have_eye && !settled && !theatre;
     }
-    if (have_eye && !theatre) {
+    const bool swimming = swim_clearance(have_eye && scene && !g_settling && !g_scripted && (!theatre || swim.diving),
+                                         fresh, fresh ? pos[1] : 0.0f);
+    if (have_eye && !theatre && !swim.diving) {
         // Only seed the facing once. Animations and automatic theatre
         // transitions have no authority over the headset's orientation.
         if (!g_yaw_set && scene && hypotf(scene[8], scene[10]) > 0.01f) {
             g_yaw = vr_rig_camera_yaw(scene);
-            g_yaw_set = true;
+            // A load can briefly expose a camera from the previous stage.
+            // Keep the seed provisional while the view is still black.
+            g_yaw_set = !g_settling;
         }
 #if !defined(__ANDROID__)
         static int follow = -1;  // desktop diagnostic
@@ -382,13 +483,6 @@ void vr_rig_begin_frame(void) {
 #endif
         memcpy(g_rig.link, pos, sizeof pos);
         mode = 1;
-        static float last_eye_y;
-        static int still;
-        still = pos[1] == last_eye_y ? still + 1 : 0;
-        last_eye_y = pos[1];
-        float feet = 0;
-        g_water = still >= SWIM_STILL_FRAMES && player_feet_y(&feet) && pos[1] - feet > SWIM_EYE_ABOVE_FEET;
-        const bool swimming = g_water && g_water_hits_before > 0;
         // Do not ease towards the water clearance: the intermediate positions are precisely where the reflection
         // breaks. Leaving the water can stay smooth because every intermediate point is already above its plane.
         if (swimming) g_swim_raise = SWIM_EYE_RAISE;
@@ -408,7 +502,7 @@ void vr_rig_begin_frame(void) {
     if (trace && (last_seen != g_memory_seen_before || last_mode != mode)) {
         fprintf(stderr, "[vr-rig] frame %llu: memory camera %s, %s person%s\n", (unsigned long long)renderer_present_count(),
                 g_memory_seen_before ? "matches the draws" : "NOT seen in the draws (fallback)", mode ? "1st" : "3rd",
-                theatre ? " (theatre: game camera far from Link)" : "");
+                swim.diving ? " (underwater)" : theatre ? " (theatre)" : "");
         last_seen = g_memory_seen_before;
         last_mode = mode;
     }

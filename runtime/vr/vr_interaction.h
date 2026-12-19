@@ -30,6 +30,20 @@ static inline VrStickRoute vr_stick_route(bool in_world, bool first_person, bool
                           .rotate_walk = free_walk};
 }
 
+// A held direction from a camera-relative sequence must not suddenly
+// walk in the headset's direction. Leave steering alone during the sequence.
+typedef struct { bool following, wait; } VrWalkHandoff;
+static inline bool vr_walk_held(VrWalkHandoff *s, bool active, bool following, float x, float y) {
+    if (!active) {
+        *s = (VrWalkHandoff){0};
+        return false;
+    }
+    if (s->following && !following) s->wait = true;
+    s->following = following;
+    if (following || (fabsf(x) < .2f && fabsf(y) < .2f)) s->wait = false;
+    return s->wait;
+}
+
 // A single gesture owns the stick until it returns to centre. Modes 0/1
 // turn the VR reference, 2 passes horizontal input to the game's camera.
 static inline VrStickOutput vr_stick_step(VrRightStick *s, float x, float y, int64_t now,
@@ -84,11 +98,11 @@ static inline VrStickOutput vr_stick_step(VrRightStick *s, float x, float y, int
 // both controls must return to neutral before either resumes its own job.
 typedef struct {
     bool ready, consumed;
-    int key;  // -1 left, 1 right, 2 Y
+    int key;  // -1 left, 1 right, 2 Y, 3 temporary theatre
 } VrShortcut;
 
 static inline int vr_shortcut_step(VrShortcut *s, bool live, bool left, bool pending,
-                                   bool click, float x, float y) {
+                                   bool click, float x, float y, bool allow_view) {
     const bool centre = !click && fabsf(x) < .25f && fabsf(y) < .25f;
     if (!live || !isfinite(x) || !isfinite(y)) {
         *s = (VrShortcut){0};
@@ -96,7 +110,7 @@ static inline int vr_shortcut_step(VrShortcut *s, bool live, bool left, bool pen
     }
     if (s->consumed) {
         if (!left && centre) *s = (VrShortcut){.ready = true};
-        else if (!left || (s->key == 2 ? !click : s->key*x < .4f)) s->key = 0;
+        else if (!left || s->key == 3 || (s->key == 2 ? !click : s->key*x < .4f)) s->key = 0;
         return s->key;
     }
     if (!left || !pending) {
@@ -109,6 +123,7 @@ static inline int vr_shortcut_step(VrShortcut *s, bool live, bool left, bool pen
     }
     if (click) s->key = 2;
     else if (fabsf(x) > .7f && fabsf(x) > fabsf(y)) s->key = x < 0 ? -1 : 1;
+    else if (allow_view && y < -.6f && -y > fabsf(x)) s->key = 3;
     else if (fabsf(y) > .6f) s->ready = false;
     s->consumed = s->key != 0;
     return s->key;

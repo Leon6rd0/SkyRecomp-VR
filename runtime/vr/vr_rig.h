@@ -68,6 +68,7 @@ void vr_rig_break_swing(void);
 void vr_rig_update_cull(const float reference[7], const float eye0[7], const float fov0[4], const float eye1[7],
                         const float fov1[4]);
 void vr_rig_recenter(void);   // reseed first-person facing from the next valid scene camera
+bool vr_rig_toggle_theatre(void);  // temporary game camera, preserve heading and saved preference
 void vr_rig_toggle_view(void);  // 1st <-> 3rd person (F6, the menu)
 float vr_rig_units_per_metre(void);
 

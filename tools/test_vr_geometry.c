@@ -14,6 +14,17 @@ static uint32_t rnd(void) {
 }
 
 static void test_mesh(void) {
+    #define HEADER "#version 460\n#extension GL_KHR_shader_subgroup_basic : require\n" \
+                   "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n"
+    assert(mesh_index_shader_safe(HEADER "void main() {}"));
+    assert(!mesh_index_shader_safe(NULL));
+    assert(!mesh_index_shader_safe(HEADER));
+    assert(!mesh_index_shader_safe(HEADER "void main() { int i = gl_VertexIndex; }"));
+    assert(!mesh_index_shader_safe(HEADER "void main() { int i = gl_BaseVertex; }"));
+    assert(!mesh_index_shader_safe(HEADER "void main() { uint i = gl_SubgroupSize; }"));
+    assert(!mesh_index_shader_safe(HEADER "void main() { subgroupBarrier(); }"));
+    assert(!mesh_index_shader_safe(HEADER "int f(){return subgroupShuffle(1,0);} void main() {}"));
+    #undef HEADER
     static uint16_t table[MESH_INDEX_BUCKETS], index[MESH_INDEX_MAX];
     static uint8_t data[40*MESH_INDEX_MAX];
     assert(!mesh_index_build(data, 32, 3, index, table));

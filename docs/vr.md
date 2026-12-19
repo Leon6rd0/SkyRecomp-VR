@@ -202,17 +202,30 @@ drawn on the same joint as one of his pieces. Meshes on the sword's or shield's 
 blade moves with him too), nor are pieces under 24 indices (glints, effects). `[link-log]` lines in the log record
 what is learnt and what is still shown near him. His hands (rigid, to the sides) stay. VR Options >
 Movement Direction turns the left stick by the head's (or a controller's) yaw from the game camera, during gameplay,
-so forward walks where the player looks (or points). `SKYRECOMP_VR_SHOW_LINK=1` keeps all of Link. Theatre: while the game camera is more than 1500 units from Link's
-eye point (Loftwing flight, where that point stops updating; far cinematic cameras) 1st person shows the 3rd-person
-view after 20 frames (a one-off camera cut doesn't switch it), and returns below 1000 units.
+so forward walks where the player looks (or points). `SKYRECOMP_VR_SHOW_LINK=1` keeps all of Link.
 
-Swimming: the game keeps Link's eye point at the water surface, which would cut the view in half (and the water's
-screen-space reflection breaks into flat fans right at its plane). In water the eye point is more than 153 units above
-his feet (Link's actor +0x154; on land it is feet + 150, up to 151.2 measured) and holds perfectly still for 10
-frames. Then, while Link himself is drawn there, the eye is raised 12 units above the surface, eased in and out.
-The knight's rescue gives the same height numbers, but Link isn't drawn there. Following his feet instead fails
-(swimming at the surface they sit 154..196 below it); diving (an item later in the game) isn't handled yet: the
-game's eye point stays at the surface.
+### Real-time scenes and returning to play
+
+Theatre uses the live stereo camera with headset tracking and the motion vignette. Movies retain the separate
+cinema path. With a normal eye sample, five frames beyond 1500 units enter theatre and nine below 750 return to
+first person. At load, an actor position can arrive before the regular eye. For that provisional sample a shot
+wider than 580 units can open theatre. Returning while the sample is provisional takes 36 frames below 500
+with the distance and direction nearly stationary. This avoids switching during a moving close-up.
+These are camera heuristics. They cannot identify every short conversation or fixed close-up.
+
+On Quest with first person selected, click and hold the left stick and push the right stick down within
+0.6 s. This holds the game camera without changing the saved preference. Release and centre both controls,
+then repeat to release the hold. Automatic sequences can still own the camera. After a sequence, release
+the movement stick before walking in the headset's direction again. A right-stick down gesture on its own
+remains D-pad down.
+
+At the water surface the game eye can stand 154–196 units above the feet. After ten frames at a constant
+height and a player body draw at the eye, the rig adds 12 units of clearance immediately and eases out on
+land. Three qualifying surface samples arm dive detection. Three samples over 225 units above the feet then
+hand the view to the game, including when the player body is no longer visible near the surface. Four samples
+below 200 restore first person. A deep spawn with no prior surface sample needs the manual hold.
+The thresholds have synthetic regression coverage and still need a lake playthrough.
+
 `SKYRECOMP_PLAYER_SNAP=<file>` records Link's actor and the player globals every 30 frames for this kind of search.
 
 First person uses a near plane of 5 units on Quest and 15 on desktop.

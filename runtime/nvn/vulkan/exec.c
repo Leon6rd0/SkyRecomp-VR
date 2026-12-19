@@ -21,6 +21,7 @@
 #include "../renderer.h"
 #include "../../settings.h"
 #include "../../frame_rate.h"
+#include "mesh_index.h"
 #include "../../vr/vr.h"
 #include "../../vr/vr_panel_bounds.h"
 #include "../../vr/vr_rig.h"
@@ -2130,13 +2131,14 @@ static void translate_program(void *arg) {
     const char *clip = getenv("SKYRECOMP_QUEST_CLIP");
     if (p->vi->attr_mask == 15 && !p->mv && (!clip || strcmp(clip, "0"))) {
         const uint64_t h = hmix(1469598103934665603ull, p->vi->msl, strlen(p->vi->msl));
-        p->rigid_clip = h == 0xadca850bb4186d63ull || h == 0x910760ddc7af3986ull;
+        // Also recognize the same transforms with structured forward skips.
+        p->rigid_clip = h == 0xadca850bb4186d63ull || h == 0x910760ddc7af3986ull ||
+                        h == 0xda0cde4d6e26bf33ull || h == 0x0b01163d69fa7c6eull;
     }
 #endif
     p->vs_uses_vid = strstr(p->vi->msl, "gl_VertexIndex") != NULL;
 #ifdef __ANDROID__
-    p->allow_index = !p->vs_uses_vid && !strstr(p->vi->msl, "gl_BaseVertex") &&
-                     !strstr(p->vi->msl, "gl_Subgroup") && !strstr(p->vi->msl, "subgroup");
+    p->allow_index = mesh_index_shader_safe(p->vi->msl);
 #endif
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
@@ -3650,7 +3652,6 @@ static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
 }
 
 #ifdef __ANDROID__
-#include "mesh_index.h"
 
 // Keep immutable vertex data and its index list together. These banks are
 // never written while a submitted or pending draw can still refer to them.

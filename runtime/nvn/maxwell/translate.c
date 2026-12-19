@@ -2060,6 +2060,19 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
     uint8_t *label = calloc(end + 4, 1);
     label[1] = 1;
     bool any_branch = false;
+    // A sequence of disjoint predicated forward skips needs only one if per
+    // branch. Keep the PC interpreter for overlapping ranges, loops, indirect
+    // jumps, reconvergence stacks and every non-vertex or non-GLSL shader.
+    bool skips_ok = false, forward_skips = false;
+    if (c->glsl && stage == STAGE_VERTEX) {
+        const char *enable = getenv("SKYRECOMP_QUEST_FORWARD");
+#ifdef __ANDROID__
+        skips_ok = !enable || strcmp(enable, "0");
+#else
+        skips_ok = enable && !strcmp(enable, "1");  // host regression test
+#endif
+    }
+    size_t skip_end = 0;
     for (size_t i = 0; i < end; i++) {
         if (i % 4 == 0) continue;
         uint64_t w = ((const uint64_t *)code)[i];
@@ -2071,16 +2084,41 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         if (is_flow) {
             int64_t t = norm_target((int64_t)pc + 8 + sbits(w, 20, 24));
             if (t >= 0 && (size_t)(t / 8) < end) label[t / 8] = 1;
+            if (skips_ok) {
+                skips_ok = is_branch_target_op(w) && bits(w, 16, 3) != PT && i >= skip_end &&
+                           !(t & 7) && t > pc && (size_t)(t / 8) < end;
+                skip_end = (size_t)(t / 8);
+            }
             any_branch = true;
         }
         if ((w & 0xfff0000000000000ull) == 0xe250000000000000ull) {  // BRX: any instruction may be a target
             any_branch = true;
             memset(label, 1, end);
+            skips_ok = false;
         }
         if ((w & 0xfff8000000000000ull) == 0xf0f8000000000000ull || (w & 0xfff0000000000000ull) == 0xe340000000000000ull ||
-            (w & 0xfff0000000000000ull) == 0xe350000000000000ull)
+            (w & 0xfff0000000000000ull) == 0xe350000000000000ull) {
             any_branch = true;
-        (void)is_branch_target_op;
+            skips_ok = false;
+        }
+        // Every skip must rejoin by an unconditional EXIT. A self-branch in
+        // alignment padding after this instruction cannot be reached.
+        if (skips_ok && skip_end && skip_end <= i && (w >> 52) == 0xe30 && bits(w, 16, 4) == PT) {
+            for (size_t j = i + 1; j < end; j++) {
+                if (j % 4 == 0) continue;
+                uint64_t pad = ((const uint64_t *)code)[j];
+                if (bits(pad, 16, 4) != PT) { skips_ok = false; break; }
+                if ((pad & 0xfff8000000000000ull) == 0x50b0000000000000ull) continue;
+                if (is_branch_target_op(pad) && norm_target((int64_t)(j * 8) + 8 + sbits(pad, 20, 24)) == j * 8) continue;
+                skips_ok = false;
+                break;
+            }
+            if (!skips_ok) continue;
+            end = i + 1;
+            forward_skips = true;
+            any_branch = false;
+            break;
+        }
     }
     // translate
     bool dbg = maxwell_dbg_code && blob == maxwell_dbg_code && stage == STAGE_FRAGMENT;
@@ -2092,7 +2130,16 @@ ShaderInfo *maxwell_translate(const uint8_t *blob, size_t max_size, int stage, c
         uint32_t pc = (uint32_t)(i * 8);
         if (any_branch && label[i]) sp(&c->body, "  case %uu:\n", pc);
         if (annotate) sp(&c->body, "    // pc %x: %016llx\n", pc, (unsigned long long)((const uint64_t *)code)[i]);
-        emit_insn(c, ((const uint64_t *)code)[i], pc);
+        uint64_t w = ((const uint64_t *)code)[i];
+        if (forward_skips && i != 1 && label[i]) sp(&c->body, "  }\n");
+        if (forward_skips && is_branch_target_op(w)) {
+            // Evaluate the inverted predicate once, before any fall-through
+            // instruction can modify it. Labels close the corresponding block.
+            char flag[16];
+            sp(&c->body, "  if (%s) {\n", pred(c, (int)bits(w, 16, 3), !bits(w, 19, 1), flag));
+        } else {
+            emit_insn(c, w, pc);
+        }
         if (dbg && pc == maxwell_dbg_pc) {
             int rr = maxwell_dbg_reg % 1000, half = maxwell_dbg_reg / 1000;  // +1000: low f16, +2000: high f16
             c->reg_used[rr] = 1;

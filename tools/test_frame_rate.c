@@ -37,6 +37,16 @@ int main(void) {
     assert(rt_frame_rate() == 90 && rt_headset_paced());
     g_settings.frame_rate = 60;  // (an OpenXR session is the display clock whatever the desktop target)
     assert(rt_frame_rate() == 90 && rt_headset_paced());
+    RtDisplayClock clock = {0};
+    for (int i = 0; i < 2; ++i) assert(!rt_display_sample(&clock, 11111111));
+    for (int i = 0; i < 2; ++i) assert(!rt_display_sample(&clock, 13888889));
+    g_rt_headset_hz = rt_display_sample(&clock, 13888889);
+    assert(rt_frame_rate() == 72 && rt_frame_period_ns() == 13888889);
+    assert(!rt_display_sample(&clock, 27777778));
+    assert(!rt_display_sample(&clock, 0));
+    assert(!rt_display_sample(&clock, -1));
+    for (int i = 0; i < 2; ++i) assert(!rt_display_sample(&clock, 12500000));
+    assert(rt_display_sample(&clock, 12500000) == 80);
     g_rt_headset_hz = 0;
     g_settings.frame_rate = 120;
     rt_sky_frame_step(0.5f);  // (the first-ever call: the flat fallback, no prior beat - discarded)

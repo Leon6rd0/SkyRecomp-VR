@@ -6,6 +6,7 @@
 #include "vr.h"
 #include "vr_internal.h"
 #include "vr_fade.h"
+#include "../frame_rate.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -254,6 +255,32 @@ static bool load_instance_functions(void) {
 
 // ---- the headset's hidden area (XR_KHR_visibility_mask): per eye, triangles in view space on the z = -1 plane
 // (tangents of the view angles), the parts of the eye image the lenses / faceplate never show.
+#if defined(__ANDROID__)
+static bool has_display_rate;
+static RtDisplayClock display_clock;
+
+static void quest_session_rate(void) {
+    display_clock = (RtDisplayClock){0};
+    if (!has_display_rate) return;
+    PFN_xrEnumerateDisplayRefreshRatesFB enumerate = NULL;
+    PFN_xrRequestDisplayRefreshRateFB request = NULL;
+    if (XR_FAILED(p_xrGetInstanceProcAddr(xr_instance, "xrEnumerateDisplayRefreshRatesFB", (PFN_xrVoidFunction *)&enumerate)) ||
+        XR_FAILED(p_xrGetInstanceProcAddr(xr_instance, "xrRequestDisplayRefreshRateFB", (PFN_xrVoidFunction *)&request)) ||
+        !enumerate || !request) return;
+    float modes[32];
+    uint32_t n = 0;
+    if (XR_FAILED(enumerate(xr_session, 32, &n, modes))) return;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (fabsf(modes[i] - 72.0f) < 0.01f) {
+            // A request is asynchronous. Only measured periods update the clock.
+            XrResult result = request(xr_session, modes[i]);
+            LOG("[vr] session request 72 Hz, result %d\n", (int)result);
+            break;
+        }
+    }
+}
+#endif
+
 static bool has_visibility_mask;
 static float *hidden_xy[2];  // (x, y) per vertex, 3 per triangle
 static uint32_t hidden_n[2];
@@ -351,12 +378,14 @@ static bool create_instance(void) {
     }
     // XR_KHR_visibility_mask: the parts of each eye image the headset hides (hidden_mesh_load)
     has_visibility_mask = runtime_has_extension(XR_KHR_VISIBILITY_MASK_EXTENSION_NAME);
-    const char *extensions[3] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    const char *extensions[4] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
     uint32_t n_extensions = 1;
     if (has_visibility_mask) extensions[n_extensions++] = XR_KHR_VISIBILITY_MASK_EXTENSION_NAME;
     XrInstanceCreateInfo ci = {.type = XR_TYPE_INSTANCE_CREATE_INFO, .enabledExtensionNames = extensions};
 #ifdef __ANDROID__
     extensions[n_extensions++] = XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME;
+    has_display_rate = runtime_has_extension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+    if (has_display_rate) extensions[n_extensions++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
     XrInstanceCreateInfoAndroidKHR android_info = {.type = XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, .applicationVM = vm,
                                                    .applicationActivity = activity};
     ci.next = &android_info;
@@ -573,7 +602,7 @@ bool vr_vulkan_init(void *instance_, void *physical_device_, void *device_, uint
 void vr_shutdown(void) {
     if (frame.begun) vr_frame_end();
     running = available = reference_valid = false;
-    { extern int g_rt_headset_hz; g_rt_headset_hz = 0; }  // (frame_rate.c: back to the chosen target)
+    g_rt_headset_hz = 0;  // (frame_rate.c: back to the chosen target)
     atomic_store(&focus_requested, false);
     memset(&frame, 0, sizeof frame);
     set_stage(STAGE_IDLE);
@@ -619,6 +648,9 @@ void vr_poll(void) {
                                             .primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO};
                 if (xr_ok(p_xrBeginSession(xr_session, &begin), "xrBeginSession")) {
                     running = true;
+#if defined(__ANDROID__)
+                    quest_session_rate();
+#endif
                     reference_valid = false;
                     extern void input_controller_style_changed(void);
                     input_controller_style_changed();  // (the game opens the Joy-Con pair's motion sensors)
@@ -634,12 +666,14 @@ void vr_poll(void) {
             } else if (state == XR_SESSION_STATE_STOPPING && running) {
                 if (frame.begun) vr_frame_end();
                 p_xrEndSession(xr_session);
+                g_rt_headset_hz = 0;
                 running = false;
                 extern void input_controller_style_changed(void);
                 input_controller_style_changed();
                 set_status("OpenXR session stopped");
             } else if (state == XR_SESSION_STATE_EXITING || state == XR_SESSION_STATE_LOSS_PENDING) {
                 running = available = false;
+                g_rt_headset_hz = 0;
                 set_status("OpenXR session ended");
             }
         } else if (event.type == XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING) {
@@ -760,16 +794,23 @@ bool vr_frame_begin(void) {
         set_stage(STAGE_IDLE);
         return false;
     }
+#if defined(__ANDROID__)
+    const int observed_hz = rt_display_sample(&display_clock, fs.predictedDisplayPeriod);
+    if (observed_hz && observed_hz != g_rt_headset_hz) {
+        g_rt_headset_hz = observed_hz;
+        LOG("[vr] headset refresh %d Hz\n", observed_hz);
+    }
+#else
     {   // The headset's nominal refresh (frame_rate.c): the shortest period it has predicted. SteamVR lengthens the
         // period to a fraction of the refresh while it throttles a late application, so the minimum is the real rate.
         static XrDuration shortest;
-        extern int g_rt_headset_hz;
         if (fs.predictedDisplayPeriod > 1000000 && (!g_rt_headset_hz || fs.predictedDisplayPeriod < shortest)) {
             shortest = fs.predictedDisplayPeriod;
             g_rt_headset_hz = (int)(1e9 / (double)shortest + 0.5);
             LOG("[vr] headset refresh %d Hz\n", g_rt_headset_hz);
         }
     }
+#endif
     {   // SKYRECOMP_VR_PACE_TRACE=1: every 300 frames, the headset's refresh and the time spent waiting for it
         static int trace = -1;
         static uint64_t waited, frames, last_ns;

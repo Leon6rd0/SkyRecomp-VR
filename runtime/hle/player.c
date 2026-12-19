@@ -152,7 +152,7 @@ static bool game_camera_view_live(float view[12]) {
 // next frame while a frame is drawn: what the draws need from game memory is taken when their list is submitted, and
 // the replay thread reads that instead of live memory.
 typedef struct PlayerSnap {
-    bool eye_ok, feet_ok, cam_ok, beetle, boss_lock, yaw_ok;
+    bool eye_ok, feet_ok, cam_ok, beetle, boss_lock, yaw_ok, provisional;
     float eye[3], feet, cam[12], yaw;
 } PlayerSnap;
 static __thread const PlayerSnap *tl_snap;
@@ -161,6 +161,7 @@ size_t player_snapshot_size(void) { return sizeof(PlayerSnap); }
 void player_snapshot_take(void *out) {
     PlayerSnap *s = out;
     s->eye_ok = player_eye_live(s->eye);
+    s->provisional = s->eye_ok && !heap_ptr(*(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF);
     s->feet_ok = player_feet_y_live(&s->feet);
     s->cam_ok = game_camera_view_live(s->cam);
     s->beetle = player_beetle_flying_live();
@@ -168,6 +169,13 @@ void player_snapshot_take(void *out) {
     s->yaw_ok = player_yaw_live(&s->yaw);
 }
 void player_snapshot_use(const void *snap) { tl_snap = snap; }  // (this thread; NULL: live memory again)
+
+// The actor-position fallback is also used before the first step on a normal
+// load. The rig combines this signal with a wide camera, never uses it alone.
+bool player_eye_provisional(void) {
+    if (tl_snap) return tl_snap->provisional;
+    return g_is_skyward_100 && !heap_ptr(*(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF);
+}
 
 bool player_eye(float eye[3]) {
     if (!tl_snap) return player_eye_live(eye);

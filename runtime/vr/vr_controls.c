@@ -246,15 +246,11 @@ static bool panel_pointer(SkyJoyConSensor *s) {
 // Aiming an item (a reticle on screen): the Joy-Con orientation that puts the game's reticle where the right
 // controller points (runtime/hle/vr_aim.c vr_aim_pointer), with the menu pointer's mapping.
 static bool aim_pointer(SkyJoyConSensor *s) {
-    extern bool vr_aim_pointer(float *u, float *v);
+    extern bool vr_aim_pointer(float *u, float *v, float gyro[3]);
     float u, v;
-    if (!vr_aim_pointer(&u, &v)) return false;
+    if (!vr_aim_pointer(&u, &v, s->gyro)) return false;
     vr_pointer_direction(u, v, s->direction);
     for (int i = 0; i < 3; i++) s->accel[i] = -s->direction[i * 3 + 2];  // (gravity as it would be held: see above)
-    {   // (the Slingshot aimed with the controller: the game's pointer held still - no turning either)
-        extern bool vr_aim_slingshot(void);
-        if (vr_aim_slingshot()) for (int i = 0; i < 3; i++) s->gyro[i] = 0;
-    }
     static int logged;
     if (!logged++) LOG("[vr] aiming: the item aims where the right controller points\n");
     return true;

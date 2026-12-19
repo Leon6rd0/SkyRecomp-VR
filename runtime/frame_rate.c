@@ -6,18 +6,22 @@
 
 // VR (vr.c): the headset's nominal refresh rate while a session runs, else 0. With a high frame rate chosen, the game
 // targets it (a 144 Hz headset: 144 FPS), and OpenXR's frame wait paces the frames.
-int g_rt_headset_hz;
+_Atomic int g_rt_headset_hz;
 
 int rt_frame_rate(void) {
     // An active OpenXR session is the display clock. Requiring the separate
     // desktop frame-rate option to be changed left a 144 Hz headset fed by the
     // game's 60 Hz limiter, forcing SteamVR to synthesize most frames. The
     // high-rate hooks below retain real-time simulation speed.
-    if (g_is_skyward && g_rt_headset_hz >= 60 && g_rt_headset_hz <= 360) return g_rt_headset_hz;
+    const int hz = atomic_load(&g_rt_headset_hz);
+    if (g_is_skyward && hz >= 60 && hz <= 360) return hz;
     if (!g_is_skyward || (g_settings.frame_rate != 120 && g_settings.frame_rate != 144)) return 60;
     return g_settings.frame_rate;
 }
-uint64_t rt_frame_period_ns(void) { return (1000000000ull + rt_frame_rate() / 2) / rt_frame_rate(); }
+uint64_t rt_frame_period_ns(void) {
+    const int hz = rt_frame_rate();
+    return (1000000000ull + hz / 2) / hz;
+}
 float rt_frame_scale(void) { return 60.0f / rt_frame_rate(); }
 bool rt_headset_paced(void) { return g_rt_headset_hz > 0 && rt_frame_rate() > 60; }
 

@@ -234,13 +234,19 @@ static bool menu_input(SkyVrControllers *s) {
 #if defined(__ANDROID__)
     static VrShortcut shortcut;
     const bool available = s->active && !refocus && !was_captured && !menu_input_captured();
+    extern bool player_eye(float eye[3]), vr_game_paused(void);
+    const bool allow_view = available && stick && stick_pending && g_vr_config.view_mode == 1 &&
+                            player_eye(NULL) && !vr_game_paused();
     const int key = vr_shortcut_step(&shortcut, available, stick, stick_pending,
-                                     (s->buttons & SKY_JC_X) != 0, s->stick[1][0], s->stick[1][1]);
+                                     (s->buttons & SKY_JC_X) != 0, s->stick[1][0], s->stick[1][1], allow_view);
     if (shortcut.consumed) {
         stick_pending = false;
         pulse_until = 0;
         s->buttons &= ~(uint32_t)SKY_JC_X;
-        if (key) s->buttons |= key == 2 ? SKY_JC_Y : key < 0 ? SKY_JC_LEFT : SKY_JC_RIGHT;
+        if (key == 3) {
+            bool held = vr_rig_toggle_theatre();
+            haptic(0, held ? .55f : .25f, held ? 55 : 25);
+        } else if (key) s->buttons |= key == 2 ? SKY_JC_Y : key < 0 ? SKY_JC_LEFT : SKY_JC_RIGHT;
         s->stick[1][0] = s->stick[1][1] = 0;
     } else if (shortcut.ready && stick_pending && stick && fabsf(s->stick[1][0]) > fabsf(s->stick[1][1])) {
         s->stick[1][0] = 0;  // don't smooth-turn on the way to the D-pad threshold
@@ -456,6 +462,9 @@ void vr_input_sync(XrSpace space, XrTime time, const float reference[7]) {
     VrRigAnchor follow;
     const bool theatre = in_world && first && (vr_rig_settling() || vr_rig_follow_anchor(&follow));
     VrStickRoute route = vr_stick_route(in_world, first, theatre, g_vr_config.turn_mode);
+    static VrWalkHandoff walk;
+    if (vr_walk_held(&walk, in_world && first, theatre, s.stick[0][0], s.stick[0][1]))
+        s.stick[0][0] = s.stick[0][1] = 0;
     static VrRightStick right;
     const bool right_used = fabsf(s.stick[1][0]) > 0.25f || fabsf(s.stick[1][1]) > 0.25f;
     VrStickOutput intent = vr_stick_step(&right, s.stick[1][0], s.stick[1][1], time,

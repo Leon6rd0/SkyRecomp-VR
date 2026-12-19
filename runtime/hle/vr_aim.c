@@ -15,6 +15,7 @@
 // Slingshot's dot) counts only after a real piece in the same frame: other screens draw it too.
 // SKYRECOMP_AIM_LOG=1: the end point and its depth samples every 60 frames.
 #include <math.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,6 +29,7 @@ bool game_camera_view(float view[12]);  // runtime/hle/player.c: the game camera
 bool vr_rig_controller_aim(float o[3], float d[3]);  // runtime/vr/vr_rig.c: the right controller's ray, game world
 extern uint64_t renderer_present_count(void);
 bool vr_game_paused(void);
+bool player_beetle_flying(void), player_boss_lock(void);
 
 #define NS 48
 #define RANGE_NEAR 20.0f
@@ -35,21 +37,29 @@ bool vr_game_paused(void);
 static float g_eye[2][16], g_game[16];  // eye k's camera (game camera space -> its clip space), the game's projection
 static uint64_t g_eye_frame[2] = {~0ull, ~0ull};
 static float g_center[2];               // the reticle's centre on the game's screen (NDC), from its unrotated pieces
-static uint64_t g_center_frame = ~0ull;
-static struct { float w[NS][3], d[NS], t[NS]; bool ok[NS]; int n; } g_probe[2];  // per probe slot (exec.c): points, depth, path length
+static _Atomic uint64_t g_center_frame = ~0ull;
+// Only publish the projection at a reticle draw. The renderer can already
+// be preparing a different camera when the game samples the right hand.
+static pthread_mutex_t g_aim_lock = PTHREAD_MUTEX_INITIALIZER;
+static float g_input_projection[16];
+static struct { float w[NS][3], d[NS], t[NS]; bool ok[NS]; int n; uint64_t frame; } g_probe[2];  // per probe slot (exec.c): points, depth, path length
 int vr_slingshot_path(float (*pts)[3], int n, float max_len);  // runtime/hle/vr_slingshot.c
 bool vr_slingshot_on(void);
-static uint64_t g_sling_frame = ~0ull;
+static _Atomic uint64_t g_sling_frame = ~0ull;
 void vr_aim_slingshot_seen(void) { g_sling_frame = renderer_present_count(); }  // (exec.c: its reticle is on screen)
+// Draws are reported by the renderer, while the game samples the right hand independently.
+// Only a current reticle may change a sensor. The longer grace period for depth is visual.
+static bool input_recent(uint64_t frame, uint64_t seen) {
+    return seen != UINT64_MAX && seen <= frame && frame - seen <= 2;
+}
 // Free sword swings yield to an aimed item even with the 3D reticle and controller aiming disabled.
 bool vr_aim_item_active(void) {
     const uint64_t f = renderer_present_count();
-    return (g_center_frame != ~0ull && f - g_center_frame <= 2) ||
-           (g_sling_frame != ~0ull && f - g_sling_frame <= 2);
+    return input_recent(f, g_center_frame) || input_recent(f, g_sling_frame);
 }
 // The Slingshot aimed with the controller: its seed's flight is probed (vr_slingshot_path) and the marker shown there
 bool vr_aim_slingshot(void) {
-    return g_sling_frame != ~0ull && g_sling_frame + 10 >= renderer_present_count() && vr_slingshot_on();
+    return input_recent(renderer_present_count(), g_sling_frame) && vr_slingshot_on();
 }
 // (the probe's points as a path: the point at path length t, between its samples)
 static void probe_point(int slot, float t, float out[3]) {
@@ -62,7 +72,7 @@ static void probe_point(int slot, float t, float out[3]) {
     for (int j = 0; j < 3; j++) out[j] = w[i - 1][j] + (w[i][j] - w[i - 1][j]) * f;
 }
 static float g_P[3];                    // the end point, world
-static uint64_t g_P_frame = ~0ull;
+static _Atomic uint64_t g_P_frame = ~0ull;
 
 bool vr_aim_enabled(void) {
     static int off = -1;
@@ -101,7 +111,15 @@ void vr_aim_camera(int eye, const float eye_block[28], const float game_block[28
     g_eye_frame[eye] = renderer_present_count();
 }
 
-void vr_aim_center(float x, float y) { g_center[0] = x, g_center[1] = y, g_center_frame = renderer_present_count(); }
+void vr_aim_center(float x, float y) {
+    const uint64_t frame = renderer_present_count();
+    pthread_mutex_lock(&g_aim_lock);
+    memcpy(g_input_projection, g_game, sizeof g_game);
+    g_center[0] = x;
+    g_center[1] = y;
+    g_center_frame = frame;
+    pthread_mutex_unlock(&g_aim_lock);
+}
 
 static bool to_clip(const float M[16], const float c[3], float o[4]) {
     for (int i = 0; i < 4; i++) o[i] = M[i * 4] * c[0] + M[i * 4 + 1] * c[1] + M[i * 4 + 2] * c[2] + M[i * 4 + 3];
@@ -172,12 +190,16 @@ int vr_aim_probe(int slot, float u[], float v[], int max, bool flip_y, bool minu
         u[i] = ok ? x * 0.5f + 0.5f : 0;
         v[i] = ok ? (flip_y ? -y : y) * 0.5f + 0.5f : 0;
     }
+    g_probe[slot].frame = f;
     g_probe[slot].n = n;
     return n;
 }
 
 void vr_aim_result(int slot, const float scene[], int n) {
     if (slot < 0 || slot > 1 || n != g_probe[slot].n || n < 2) return;
+    // A completed readback may sit uncollected until the next item comes out. Its age starts at the draw.
+    const uint64_t frame = g_probe[slot].frame, now = renderer_present_count();
+    if (frame > now || now - frame > 10 || (g_P_frame <= now && frame < g_P_frame)) return;
     const float *d = g_probe[slot].d;
     const bool *ok = g_probe[slot].ok;
     int first = -1, final = -1;  // (reversed depth - far is 0 - told by the line's own on-screen samples)
@@ -210,8 +232,10 @@ void vr_aim_result(int slot, const float scene[], int n) {
     const float t = steady_t > 0 && t_new < steady_t * 1.5f && steady_t < t_new * 1.5f
                         ? expf(logf(steady_t) * 0.6f + logf(t_new) * 0.4f) : t_new;
     steady_t = t;
+    pthread_mutex_lock(&g_aim_lock);
     probe_point(slot, fminf(t, t_end), g_P);
-    g_P_frame = renderer_present_count();
+    g_P_frame = frame;
+    pthread_mutex_unlock(&g_aim_lock);
     static int log = -1;
     if (log < 0) log = getenv("SKYRECOMP_AIM_LOG") != NULL;
     static uint64_t last;
@@ -236,44 +260,54 @@ void vr_aim_result(int slot, const float scene[], int n) {
 #define AIM_FAR 3000.0f     // (the ray's point that is put on the screen: far enough that its origin hardly matters)
 #define AIM_GAIN 0.12f      // (of the reticle's error fed back per game frame)
 #define AIM_BIAS_MAX 0.6f
-bool vr_aim_pointer(float *u_out, float *v_out) {
+bool vr_aim_pointer(float *u_out, float *v_out, float gyro[3]) {
     static float bias[2];
     static uint64_t last;
     const uint64_t f = renderer_present_count();
-    // A menu can open while the last item reticle is still recent. Let the panel take the pointer immediately.
-    if (!g_vr_hud_config.aim_with_controller || vr_game_paused()) {
+    const uint64_t centre = g_center_frame, sling = g_sling_frame;
+    const bool item = input_recent(f, centre), seed = input_recent(f, sling);
+    // A newer centre belongs to the next item. Never carry a held pointer into flight or the lock puzzle.
+    if ((!item && !seed) || !g_vr_hud_config.aim_with_controller || vr_game_paused() ||
+        player_beetle_flying() || player_boss_lock()) {
         bias[0] = bias[1] = 0;
         return false;
     }
     // The Slingshot aimed with the controller (vr_slingshot.c): its shot goes where the hand points whatever the game
     // aims at, so the game is held still - its pointer at the screen's centre - rather than turning its camera and
     // its aim with the controller's motion (the controls felt like the gyro's, not the hand's place).
-    if (vr_aim_slingshot()) {
+    if (seed && (!item || sling >= centre) && vr_slingshot_on()) {
         *u_out = 0.5f, *v_out = 0.5f;
+        // Use this same sample for the gyro decision, even if the renderer advances meanwhile.
+        gyro[0] = gyro[1] = gyro[2] = 0;
         bias[0] = bias[1] = 0;
         return true;
     }
-    if (g_center_frame == ~0ull || g_center_frame + 10 < f) {
+    if (!item) {
         bias[0] = bias[1] = 0;  // (no reticle on screen: the next item starts afresh)
         return false;
     }
     float o[3], d[3], V[12], c[3], k[4];
-    if (!vr_rig_controller_aim(o, d) || !game_camera_view(V) || !(fabsf(g_game[0]) > 1e-4f && fabsf(g_game[5]) > 1e-4f))
-        return false;
-    // (where the controller's ray meets the world - the 3D reticle's point, from its ray: vr_aim_probe - else far along it)
+    if (!vr_rig_controller_aim(o, d) || !game_camera_view(V)) return false;
     float p[3] = {o[0] + d[0] * AIM_FAR, o[1] + d[1] * AIM_FAR, o[2] + d[2] * AIM_FAR};
-    if (g_P_frame != ~0ull && g_P_frame + 10 >= f) memcpy(p, g_P, sizeof p);
+    float projection[16], reticle[2];
+    pthread_mutex_lock(&g_aim_lock);
+    const bool current = centre == g_center_frame && sling == g_sling_frame;
+    memcpy(projection, g_input_projection, sizeof projection);
+    memcpy(reticle, g_center, sizeof reticle);
+    if (input_recent(f, g_P_frame) && (!seed || g_P_frame > sling)) memcpy(p, g_P, sizeof p);
+    pthread_mutex_unlock(&g_aim_lock);
+    if (!current || !(fabsf(projection[0]) > 1e-4f && fabsf(projection[5]) > 1e-4f)) return false;
     to_cam(V, p, c);
     float x, y;
-    if (to_clip(g_game, c, k)) x = k[0] / k[3], y = k[1] / k[3];
+    if (to_clip(projection, c, k)) x = k[0] / k[3], y = k[1] / k[3];
     else x = c[0] > 0 ? 4.0f : -4.0f, y = c[1] > 0 ? 4.0f : -4.0f;  // (behind the camera: past the edge it's on)
     extern int nvn_window_origin(void);
     const bool flip = nvn_window_origin() == 0;  // (the screen's rows run down; clip y up unless the origin is the top)
     const float want[2] = {x * 0.5f + 0.5f, (flip ? -y : y) * 0.5f + 0.5f};
-    const float now[2] = {g_center[0] * 0.5f + 0.5f, (flip ? -g_center[1] : g_center[1]) * 0.5f + 0.5f};
+    const float now[2] = {reticle[0] * 0.5f + 0.5f, (flip ? -reticle[1] : reticle[1]) * 0.5f + 0.5f};
     const bool inside = want[0] > 0.05f && want[0] < 0.95f && want[1] > 0.05f && want[1] < 0.95f &&
                         now[0] > 0.02f && now[0] < 0.98f && now[1] > 0.02f && now[1] < 0.98f;
-    if (f != last && inside && g_center_frame + 2 >= f)
+    if (f != last && inside)
         for (int i = 0; i < 2; i++) bias[i] = fmaxf(-AIM_BIAS_MAX, fminf(AIM_BIAS_MAX, bias[i] + AIM_GAIN * (want[i] - now[i])));
     last = f;
     *u_out = fmaxf(-0.4f, fminf(1.4f, want[0] + bias[0]));

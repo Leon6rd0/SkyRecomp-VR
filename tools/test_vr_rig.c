@@ -12,7 +12,9 @@
 // ---- what vr_rig.c links against in the game
 VRConfig g_vr_config = {.world_scale = 100.0f, .level_horizon = true};
 static uint64_t frame;
-static bool missing;
+static bool missing, beetle, boss_lock, provisional;
+bool player_eye_provisional(void) { return provisional; }
+static float feet_gap = NAN;
 static float point[3] = {0, 150, 0};
 bool player_eye(float eye[3]) {
     if (!missing && eye) memcpy(eye, point, sizeof point);
@@ -24,8 +26,8 @@ void door_track(void) {}
 bool door_matrix(float m[12]) { (void)m; return false; }
 bool door_at(void) { return false; }
 bool vr_sword_out(void) { return false; }
-bool player_beetle_flying(void) { return false; }
-bool player_boss_lock(void) { return false; }
+bool player_beetle_flying(void) { return beetle; }
+bool player_boss_lock(void) { return boss_lock; }
 void vr_aim_slingshot_seen(void) {}
 float door_open(void) { return 0; }
 float door_hinge_x(void) { return 0; }
@@ -34,7 +36,11 @@ bool door_handle_pose(float f, float p[3], float *s, float a[9]) {
     (void)f; (void)p; (void)s; (void)a; return false;
 }
 bool player_yaw(float *y) { (void)y; return false; }
-bool player_feet_y(float *y) { (void)y; return false; }
+bool player_feet_y(float *y) {
+    if (!isfinite(feet_gap)) return false;
+    *y = point[1] - feet_gap;
+    return true;
+}
 bool sky_vr_camera_with_view(const float *m, const float *g, const float *v, const float *f, float n, float *o) {
     (void)m; (void)g; (void)v; (void)f; (void)n; (void)o; return false;
 }
@@ -134,11 +140,46 @@ static void test_head_tracking(const float ref[7]) {
     CHECK(g_rig.mode == 1 && near(a.origin[0], point[0], .001f) && near(a.rotation[0], 1, 1e-5f));
     CHECK(!vr_rig_settling());
 
-    for (int i = 0; i < 19; i++) step(90, 0, 1800);
+    for (int i = 0; i < 4; i++) step(90, 0, 1800);
     CHECK(g_rig.mode == 1);
     step(90, 0, 1800);
     CHECK(g_rig.mode == 0);
-    a = step(90, 0, 400);
+    for (int i = 0; i < 8; ++i) step(90, 0, 400);
+    CHECK(g_rig.mode == 0);
+    step(-30, 0, 850);
+    for (int i = 0; i < 9; ++i) a = step(90, 0, 400);
+    CHECK(g_rig.mode == 1 && near(a.rotation[0], 1, 1e-5f));
+    // Load with an actor but no normal eye yet, a wide shot, a cut-in,
+    // another pan, then a handoff without adopting the cinematic yaw.
+    provisional = true;
+    for (int i = 0; i < 45; ++i) step(5, 0, 400);
+    CHECK(g_rig.mode == 1);
+    for (int i = 0; i < 5; ++i) step(-45, 0, 630);
+    CHECK(g_rig.mode == 0 && !vr_rig_settling());
+    // A slow close-up lasts longer than the stationary return delay.
+    for (int i = 0; i < 90; ++i) {
+        step(125 + i * .025f, 0, 296 + i * .05f);
+        CHECK(g_rig.mode == 0);
+    }
+    CHECK(g_rig.mode == 0);
+    step(55, 0, 2300);
+    missing = true;
+    step(55, 0, 400);
+    missing = false;
+    for (int i = 0; i < 50; ++i) step(-120, 0, 785);
+    CHECK(g_rig.mode == 0);
+    for (int i = 0; i < 36; ++i) step(0, 0, 400);
+    CHECK(g_rig.mode == 1);  // motionless load without a first step
+    for (int i = 0; i < 5; ++i) step(0, 0, 700);
+    CHECK(g_rig.mode == 0);
+    provisional = false;
+    for (int i = 0; i < 9; ++i) a = step(70, 0, 590);
+    CHECK(g_rig.mode == 1 && near(a.rotation[0], 1, 1e-5f));
+    CHECK(vr_rig_toggle_theatre());
+    for (int i = 0; i < 12; ++i) step(-120, 0, 400);
+    CHECK(g_rig.mode == 0 && g_vr_config.view_mode == 1);
+    CHECK(!vr_rig_toggle_theatre());
+    a = step(-120, 0, 400);
     CHECK(g_rig.mode == 1 && near(a.rotation[0], 1, 1e-5f));
     vr_rig_recenter();
     a = step(90, 0, 400);
@@ -149,6 +190,92 @@ static void test_head_tracking(const float ref[7]) {
     vr_rig_toggle_view();
     a = step(0, 0, 400);
     CHECK(g_rig.mode == 1 && near(a.rotation[0], 1, 1e-5f));
+}
+
+static VrRigAnchor swim_step(float gap, bool draw) {
+    feet_gap = gap;
+    VrRigAnchor a = step(60, 0, 400);
+    if (draw) {
+        float camera[28] = {0}, body[110 * 12] = {0};
+        unsigned char mesh[96] = {4};
+        for (int i = 0; i < 110; i++) body[12 * i + 11] = -400;
+        CHECK(vr_rig_is_link_draw(camera, sizeof camera, body, sizeof body, 1200, (uintptr_t)mesh, sizeof mesh));
+    }
+    return a;
+}
+
+static void test_campaign_cameras(void) {
+    step(0, 0, 400);  // seed yaw before any automatic camera transitions
+    // Scenery far away is not required for the Beetle or a boss lock. Absorb four bad reads.
+    for (int i = 0; i < 170 && vr_rig_settling(); ++i) step(0, 0, 400);
+    CHECK(!vr_rig_settling());
+    for (int i = 0; i < 2; ++i) {
+        beetle = i == 0;
+        boss_lock = !beetle;
+        step(60, 0, 400);
+        CHECK(g_rig.mode == 0);
+        beetle = boss_lock = false;
+        for (int j = 0; j < 4; j++) {
+            step(60, 0, 400);
+            CHECK(g_rig.mode == 0);
+        }
+        VrRigAnchor a = step(60, 0, 400);
+        CHECK(g_rig.mode == 1 && near(a.rotation[0], 1, 1e-5f));
+    }
+    beetle = true;
+    for (int i = 0; i < 20; i++) step(60, 0, 1800);
+    beetle = false;
+    for (int i = 0; i < 5; i++) step(60, 0, 1800);
+    CHECK(g_rig.mode == 0);  // a far cinematic still owns the camera
+    for (int i = 0; i < 9; ++i) step(0, 0, 400);
+    CHECK(g_rig.mode == 1);
+
+    // A long drop alone, or even surface-like heights without a player body, cannot initiate a dive.
+    for (int i = 0; i < 16; i++) swim_step(290, true);
+    swim_step(180, true);  // a single frame at a surface-like height
+    for (int i = 0; i < 5; i++) swim_step(290, true);
+    swim_step(150, false);
+    for (int i = 0; i < 16; i++) swim_step(180, false);
+    for (int i = 0; i < 5; i++) swim_step(290, false);
+    CHECK(g_rig.mode == 1);
+    for (int i = 0; i < 16; i++) swim_step(i & 1 ? 154 : 196, true);
+    VrRigAnchor a = swim_step(196, true);
+    CHECK(near(a.origin[1], point[1]+12, .001f));
+    swim_step(260, false);
+    swim_step(270, false);
+    CHECK(g_rig.mode == 1);
+    swim_step(215, false);
+    for (int i = 0; i < 3; i++) swim_step(260, false);
+    VrRigAnchor follow;
+    CHECK(g_rig.mode == 0 && vr_rig_follow_anchor(&follow));
+    missing = true;
+    swim_step(190, false);
+    missing = false;
+    swim_step(NAN, false);
+    swim_step(320, false);
+    CHECK(g_rig.mode == 0 && !vr_rig_settling());
+    for (int i = 0; i < 3; i++) swim_step(195, false);
+    CHECK(g_rig.mode == 0);
+    swim_step(215, false);
+    for (int i = 0; i < 4; i++) a = swim_step(195, false);
+    CHECK(g_rig.mode == 1 && near(a.origin[1], point[1]+12, .001f));
+    CHECK(near(a.rotation[0], 1, 1e-5f));  // no inherited camera yaw
+    swim_step(150, false);
+    for (int i = 0; i < 5; i++) swim_step(290, false);
+    CHECK(g_rig.mode == 1);
+    for (int i = 0; i < 10; i++) swim_step(180, true);
+    swim_step(280, false);
+    swim_step(280, false);
+    missing = true;
+    swim_step(280, false);  // the cached eye must never start a dive
+    missing = false;
+    for (int i = 0; i < 5; i++) swim_step(280, false);
+    CHECK(g_rig.mode == 1);
+    for (int i = 0; i < 18; i++) swim_step(180, true);
+    point[1] += 100;  // a different level
+    for (int i = 0; i < 16; i++) swim_step(290, false);
+    CHECK(g_rig.mode == 1);
+    feet_gap = NAN;
 }
 
 static void test_tracked_arms(const float ref[7]) {
@@ -330,8 +457,9 @@ int main(void) {
 
     test_head_tracking(ref);
     test_tracked_arms(ref);
+    test_campaign_cameras();
     if (failures) return EXIT_FAILURE;
     printf("vr_rig: 3rd person = game camera, IPD, yaw-only reference, level horizon, offsets, 1st person anchor, "
-           "room-scale steps and head tracking through rolls and fallback OK\n");
+           "room-scale steps and head tracking through rolls, dives, Beetle and boss locks OK\n");
     return EXIT_SUCCESS;
 }

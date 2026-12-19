@@ -2,8 +2,23 @@
 // the first matching original vertex. The table never decides equality.
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+
+// The GLSL preamble always declares the subgroup extensions. Ignore
+// just those declarations. Check helpers outside main as well as its body.
+static inline bool mesh_index_shader_safe(const char *src) {
+    if (!src || !strstr(src, "void main()") || strstr(src, "gl_VertexIndex") ||
+        strstr(src, "gl_BaseVertex") || strstr(src, "gl_Subgroup")) return false;
+    const char prefix[] = "#extension GL_KHR_shader_";
+    for (const char *p = src; (p = strstr(p, "subgroup")); p += 8) {
+        if ((size_t)(p - src) < sizeof prefix - 1) return false;
+        const char *line = p - (sizeof prefix - 1);
+        if ((line != src && line[-1] != '\n') || memcmp(line, prefix, sizeof prefix - 1)) return false;
+    }
+    return true;
+}
 
 enum { MESH_INDEX_MAX = 32766, MESH_INDEX_BUCKETS = 65536 };
 
