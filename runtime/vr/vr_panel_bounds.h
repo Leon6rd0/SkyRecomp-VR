@@ -5,6 +5,12 @@
 
 typedef struct { uint32_t x, y, w, h; } VrPanelBounds;
 
+// A bottom-up projection layer also flips the HUD baked into it.
+// Reflect clip y before composition. UVs, clip w and eye poses stay intact.
+static inline void vr_panel_flip_y(float m[16]) {
+    for (int i = 1; i < 16; i += 4) m[i] = -m[i];
+}
+
 // hud_quad.vert transforms the four corners (+/-1, +/-1, 0, 1).
 // Positive clip w at every corner makes the projected edges bounded.
 // Keep Vulkan clipping for any quad that crosses the eye plane.

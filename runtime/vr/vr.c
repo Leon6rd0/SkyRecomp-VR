@@ -30,6 +30,7 @@
 #include "nvn/vulkan/StereoCameraHook.h"
 #include "vr_rig.h"
 #include "vr_vignette.h"
+#include "vr_panel_bounds.h"
 #include "vr_settings.h"
 #include "vr_stereo_cull.h"
 #include "vr_hud.h"
@@ -188,6 +189,7 @@ static struct {
     bool hud_acquired, hud_copied;  // the HUD panel's swapchain image: acquired / recorded (submit the quad layer)
     bool hud_in_eyes;              // HUD is sampled directly, without a separate compositor layer
     bool hud_opaque;                // full-screen 2D: the panel opaque, in front of the frozen world
+    VkImage retained;               // clean native eye pair, published only after submission
     bool frozen_used;               // the eyes show the frozen world (vr_freeze_world): its poses go in the layer
     uint32_t hud_image;
     uint32_t patched[2];  // draws whose scene camera became the eye's (trace)
@@ -259,7 +261,7 @@ static bool load_instance_functions(void) {
 // ---- the headset's hidden area (XR_KHR_visibility_mask): per eye, triangles in view space on the z = -1 plane
 // (tangents of the view angles), the parts of the eye image the lenses / faceplate never show.
 #if defined(__ANDROID__)
-static bool has_display_rate, has_thread_settings;
+static bool has_display_rate, has_thread_settings, has_image_layout;
 
 // vr_poll runs on the Vulkan submission thread. Register that thread
 // for each new session. The runtime remains in charge of scheduling.
@@ -393,7 +395,7 @@ static bool create_instance(void) {
     }
     // XR_KHR_visibility_mask: the parts of each eye image the headset hides (hidden_mesh_load)
     has_visibility_mask = runtime_has_extension(XR_KHR_VISIBILITY_MASK_EXTENSION_NAME);
-    const char *extensions[5] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    const char *extensions[6] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
     uint32_t n_extensions = 1;
     if (has_visibility_mask) extensions[n_extensions++] = XR_KHR_VISIBILITY_MASK_EXTENSION_NAME;
     XrInstanceCreateInfo ci = {.type = XR_TYPE_INSTANCE_CREATE_INFO, .enabledExtensionNames = extensions};
@@ -402,6 +404,9 @@ static bool create_instance(void) {
     const char *hint = getenv("SKYRECOMP_QUEST_RENDER_THREAD");
     has_thread_settings = (!hint || strcmp(hint, "0")) && runtime_has_extension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
     if (has_thread_settings) extensions[n_extensions++] = XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME;
+    const char *layout = getenv("SKYRECOMP_QUEST_EYE_LAYOUT");
+    has_image_layout = (!layout || strcmp(layout, "0")) && runtime_has_extension(XR_FB_COMPOSITION_LAYER_IMAGE_LAYOUT_EXTENSION_NAME);
+    if (has_image_layout) extensions[n_extensions++] = XR_FB_COMPOSITION_LAYER_IMAGE_LAYOUT_EXTENSION_NAME;
     has_display_rate = runtime_has_extension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     if (has_display_rate) extensions[n_extensions++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
     XrInstanceCreateInfoAndroidKHR android_info = {.type = XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, .applicationVM = vm,
@@ -1022,6 +1027,46 @@ static bool frozen_valid, frozen_failed, freeze_next, frame_3d_next;
 // the last clean scene in the one used for that frame's colour conversion.
 static bool frozen_in_staging, staging_ready, frozen_ready;
 
+#ifdef __ANDROID__
+// A presented texture remains usable until the renderer writes it again.
+// Hold just the current pair. Materialize it on the first write, retirement
+// or menu transition, before any HUD or comfort mask can enter the snapshot.
+static VkImage held_scene;
+static bool native_pair_last_frame;
+
+bool vr_native_pair_last_frame(void) { return native_pair_last_frame; }
+
+static void vr_materialize_scene(VkCommandBuffer cb) {
+    if (!held_scene) return;
+    VkImage src = held_scene;
+    held_scene = VK_NULL_HANDLE;
+    barrier(cb, src, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    barrier(cb, staging, staging_ready ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_BLIT_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    const int32_t w = (int32_t)eye_width, h = (int32_t)eye_height;
+    const VkImageBlit region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
+                                .srcOffsets = {{0, h, 0}, {w, 0, 1}},
+                                .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
+                                .dstOffsets = {{0, 0, 0}, {w, h, 1}}};
+    vkCmdBlitImage(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, staging,
+                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region, VK_FILTER_LINEAR);
+    barrier(cb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    barrier(cb, staging, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+    frozen_in_staging = staging_ready = true;
+}
+
+void vr_preserve_scene(void *img) {
+    if (!held_scene || held_scene != img) return;
+    // Uploads run before the submission's main command buffer. Preserve
+    // the last submitted pair before either buffer can overwrite it.
+    extern VkCommandBuffer vk_upload_cmd(void);
+    vr_materialize_scene(vk_upload_cmd());
+}
+#endif
+
 void vr_freeze_world(bool freeze, bool frame_is_3d) { freeze_next = freeze; frame_3d_next = frame_is_3d; }
 // A prerendered cutscene (device.c): the eyes dark, the HUD panel (the video) larger and held still - a cinema.
 static bool g_cinema;
@@ -1037,6 +1082,10 @@ static void frozen_destroy(void) {
     frozen_memory = VK_NULL_HANDLE;
     frozen_valid = frozen_failed = false;
     frozen_in_staging = staging_ready = frozen_ready = false;
+#ifdef __ANDROID__
+    native_pair_last_frame = false;
+    held_scene = VK_NULL_HANDLE;
+#endif
 }
 
 static bool frozen_create(void) {
@@ -1133,6 +1182,9 @@ bool vr_record_eye_copies(void *command_buffer, void *left_image, void *right_im
     }
     const VkImageCopy pair = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2},
                               .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2}, .extent = {eye_width, eye_height, 1}};
+#ifdef __ANDROID__
+    if (freeze || !frame_3d || !vk_hud_layer_enabled()) vr_materialize_scene(cb);
+#endif
     if (freeze && frozen_valid) {  // (vr_freeze_world: the last 3D frame again, with its poses)
         barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -1162,6 +1214,35 @@ bool vr_record_eye_copies(void *command_buffer, void *left_image, void *right_im
     // Preserve the unmodified scene before drawing the HUD or vignette. When the
     // compositor needs a byte copy anyway, the staging image already holds it.
     const bool keep = !freeze && frame_3d && vk_hud_layer_enabled() && (!direct || frozen_create());
+#ifdef __ANDROID__
+    // The game already supplies display-ready RGBA8. Copy once, without
+    // converting sRGB or touching the original image used by the pause menu.
+    extern bool vk_quest_eye_pair(VkImage image, uint32_t w, uint32_t h);
+    if (has_image_layout && keep && !direct && flip_y && shade <= 0.005f &&
+        src[0] == src[1] && !left_layer && right_layer == 1 &&
+        source_format == VK_FORMAT_R8G8B8A8_UNORM && swapchain_format == VK_FORMAT_R8G8B8A8_SRGB &&
+        sw == eye_width && sh == eye_height && !g_eye_crop[0] && !g_eye_crop[1] &&
+        g_eye_crop[2] == 1 && g_eye_crop[3] == 1 && vk_quest_eye_pair(src[0], sw, sh)) {
+        barrier(cb, src[0], VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdCopyImage(cb, src[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &pair);
+        barrier(cb, src[0], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        held_scene = VK_NULL_HANDLE;
+        frozen_views[0] = frame.views[0];
+        frozen_views[1] = frame.views[1];
+        frozen_valid = true;
+        frozen_in_staging = false;
+        frame.retained = src[0];
+        frame.copied = true;
+        return true;
+    }
+#endif
     if (!direct && !keep && frozen_valid && frozen_in_staging) {
         // A non-world frame needs the staging image. Save the scene once
         // on this transition instead of copying both eyes on every frame.
@@ -1220,6 +1301,9 @@ bool vr_record_eye_copies(void *command_buffer, void *left_image, void *right_im
         else staging_ready = true;
     }
     if (keep) {
+#ifdef __ANDROID__
+        held_scene = VK_NULL_HANDLE;
+#endif
         frozen_in_staging = !direct;
         frozen_views[0] = frame.views[0];
         frozen_views[1] = frame.views[1];
@@ -2178,6 +2262,11 @@ static void build_layers(void) {
                          .imageArrayIndex = eye}};
     fl.layer = (XrCompositionLayerProjection){.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION, .space = local_space,
                                               .viewCount = 2, .views = fl.pv};
+#ifdef __ANDROID__
+    static const XrCompositionLayerImageLayoutFB flip = {
+        .type = XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB, .flags = XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB};
+    if (frame.retained) fl.layer.next = &flip;
+#endif
     fl.proj = frame.acquired && frame.copied;
     // The HUD panel (vr_record_hud_copy): over the eyes, blended by its (premultiplied) alpha; opaque for a
     // full-screen 2D frame (the map), in front of the frozen world.
@@ -2307,6 +2396,7 @@ bool vr_eye_panel(int eye, void **image, uint32_t *width, uint32_t *height, uint
     if (quad || eye < 0 || eye > 1 || !frame.begun || !frame.stereo || !frame.acquired || !frame.copied) return false;
     build_layers();
     if (!fl.hud || !layer_quad_mvp_eye(eye, &fl.quad_full, false, mvp)) return false;
+    if (frame.retained) vr_panel_flip_y(mvp);
     fl.panel_in_eyes = true;
     *image = (void *)images[frame.image].image;
     *width = eye_width, *height = eye_height, *format = (uint32_t)swapchain_format;
@@ -2323,6 +2413,7 @@ bool vr_eye_wrist(int eye, int piece, float mvp[16], float rect[4], float *backi
     if (eye < 0 || eye > 1 || piece < 0 || piece > 2 || !fl.built || !fl.panel_in_eyes || !fl.use_wrist ||
         !fl.wrist_count || getenv("SKYRECOMP_VR_PANEL_QUAD") || !layer_quad_mvp_eye(eye, &fl.wrist[0], false, card))
         return false;
+    if (frame.retained) vr_panel_flip_y(card);
     *backing = g_vr_hud_config.wrist_hud_background;
     static const int groups[2][4] = {{WRIST_STATUS_RECT}, {WRIST_ITEM_RECT}};
     // the piece in the card (layout pixels: x, y, w, h from its top left)
@@ -2391,6 +2482,10 @@ void vr_mirror_barriers(void *command_buffer, const VrMirrorLayer *l, int n, boo
 
 void vr_frame_end(void) {
     if (!frame.begun) return;
+#ifdef __ANDROID__
+    native_pair_last_frame = frame.retained != VK_NULL_HANDLE;
+    if (frame.retained) held_scene = frame.retained;
+#endif
     static int release_logged, end_logged;
     static uint64_t frames;
     set_stage(STAGE_END_FRAME);
@@ -2549,6 +2644,10 @@ bool vr_record_eye_copies(void *command_buffer, void *left_image, void *right_im
     (void)source_format;
     return false;
 }
+#ifdef __ANDROID__
+bool vr_native_pair_last_frame(void) { return false; }
+void vr_preserve_scene(void *img) { (void)img; }
+#endif
 void vr_frame_end(void) {}
 int64_t vr_display_time_now(void) { return 0; }
 int vr_mirror_layers(VrMirrorLayer *out, int max) { (void)out; (void)max; return 0; }

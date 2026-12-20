@@ -7731,7 +7731,23 @@ static void exec_list_stereo(uint64_t handle) {
         e = getenv("SKYRECOMP_VR_SPLIT_MIN_DRAWS");
         split_min = e ? atoi(e) : 32;
     }
-    if (split && stat_draws - draws_before >= (uint64_t)split_min) {
+    bool submit_left = split && stat_draws - draws_before >= (uint64_t)split_min;
+#ifdef __ANDROID__
+    // On large, shadow-heavy lists let the GPU start the left eye and
+    // shadow transfers while the CPU replays the right eye. Keep explicit
+    // split overrides and leave CPU-limited lists in a single submission.
+    static int schedule = -1;
+    if (schedule < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_EARLY_SUBMIT");
+        schedule = !getenv("SKYRECOMP_VR_SPLIT_EYES") && (!e || strcmp(e, "0"));
+    }
+    // The single-copy path already removes most of this pressure. Another
+    // submission there costs more CPU time than it saves on the GPU.
+    extern bool vr_native_pair_last_frame(void);
+    if (schedule && shadow.remaining && shadow.n >= 4 && stat_draws - draws_before >= 200 &&
+        !vr_native_pair_last_frame()) submit_left = true;
+#endif
+    if (submit_left) {
         renderer_submit();
         stat_eye_splits++;
     }

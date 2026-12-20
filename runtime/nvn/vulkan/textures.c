@@ -439,7 +439,13 @@ static uint32_t level_w(const TexBackend *b, uint32_t lv) { uint32_t v = b->widt
 static uint32_t level_h(const TexBackend *b, uint32_t lv) { uint32_t v = b->height >> lv; return v ? v : 1; }
 
 static void vr_eye_release(TexBackend *base);
+#ifdef __ANDROID__
+extern void vr_preserve_scene(void *image);
+#endif
 static void destroy_image(TexBackend *b) {
+#ifdef __ANDROID__
+    if (b->presented) vr_preserve_scene(b->image);
+#endif
     if (b->eye_layer) vr_eye_release(b);  // (its eye-1 backend is a layer of this image)
     views_forget(b);
     if (b->layer_alias) b->mem = VK_NULL_HANDLE;  // (the base texture's image: not ours to free)
@@ -1077,6 +1083,9 @@ static uint64_t tex_budget_ns(void) {
 }
 TexBackend *vk_tex(NvnTexture *t, bool for_render) {
     TexBackend *b = tex_backend(t);
+#ifdef __ANDROID__
+    if (b->presented) vr_preserve_scene(b->image);
+#endif
     if (t->video_uploaded) b->gpu_owned = true;
     if (t->pending_rgba) upload_pending(t, b);
     if (for_render) b->gpu_owned = true;

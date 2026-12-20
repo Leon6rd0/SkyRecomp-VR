@@ -726,6 +726,17 @@ uint64_t vk_frame_counter(void) { return g_frame_counter; }
 static float g_shot_crop[4] = {0, 0, 1, 1};
 static double last_fps_time;
 static NvnTexture *g_last_presented;
+
+#ifdef __ANDROID__
+// Only borrow a presentation target owned by the texture manager.
+bool vk_quest_eye_pair(VkImage image, uint32_t w, uint32_t h) {
+    const TexBackend *b = g_last_presented ? g_last_presented->backend : NULL;
+    return b && b->presented && b->eye_layer && !b->layer0 && !b->custom && b->gpu_owned &&
+           b->image == image && b->width == w && b->height == h && b->levels == 1 &&
+           b->samples == 1 && b->format == VK_FORMAT_R8G8B8A8_UNORM &&
+           b->vr_eye && b->vr_eye->image == image && b->vr_eye->layer0 == 1;
+}
+#endif
 static atomic_int g_vr_enabled_request = -1;
 
 // Called by the settings UI, which may be on the game thread while asynchronous replay presents on another one.
@@ -746,6 +757,10 @@ static void vr_apply_enabled_request(void) {
     unsigned action = vr_connect_tick(&connect, now, enabled, vr_available(), ready);
     if (action & VR_CONNECT_START) vr_runtime_start();
     if (action & VR_CONNECT_STOP) {
+#ifdef __ANDROID__
+        // Retiring the last presented image can queue a snapshot after the last frame.
+        if (vr_available()) renderer_submit();
+#endif
         vkDeviceWaitIdle(g_vk.dev);
         vr_shutdown();
         LOG("[vr] continuing in desktop mode\n");
@@ -1579,6 +1594,10 @@ void backend_reset(void) {
     extern void nvn_async_stop(void);
     nvn_async_stop();  // (the replay thread finishes what was queued and ends)
     if (!g_vk.dev) return;
+#ifdef __ANDROID__
+    // Retiring the last presented image can queue a snapshot after the last frame.
+    if (vr_available()) renderer_submit();
+#endif
     vkDeviceWaitIdle(g_vk.dev);
     extern void vk_textures_reset(void);
     extern void vk_exec_reset(void);

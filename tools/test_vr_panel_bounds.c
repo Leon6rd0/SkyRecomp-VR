@@ -35,6 +35,18 @@ int main(void) {
         m[12] = i / 26.0f; m[13] = 1.2f * sinf(t * 2);
         m[3] = .5f * sinf(t); m[7] = .25f * cosf(t);
         check_visible_points(m);
+        float copy[16];
+        for (int j = 0; j < 16; ++j) copy[j] = m[j];
+        copy[9] = .5f;
+        vr_panel_flip_y(copy);
+        for (int j = 0; j < 16; ++j) {
+            const float v = j == 9 ? .5f : m[j];
+            assert(copy[j] == (j % 4 == 1 ? -v : v));
+        }
+        check_visible_points(copy);
+        vr_panel_flip_y(copy);
+        assert(copy[9] == .5f);
+        for (int j = 0; j < 16; ++j) if (j != 9) assert(copy[j] == m[j]);
     }
     m[3] = 1.5f;
     b = vr_panel_bounds(m, 1680, 1760);

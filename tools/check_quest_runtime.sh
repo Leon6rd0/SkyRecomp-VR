@@ -30,6 +30,6 @@ run_check vr_aim runtime/hle/vr_aim.c
 run_check vr_rig runtime/vr/vr_rig.c -DSKYRECOMP_RIG_CACHE_TEST
 run_check vr_joycon runtime/nvn/vulkan/JoyConTranslator.cpp
 run_check stereo_camera_hook runtime/nvn/vulkan/StereoCameraHook.cpp
-for test in vr_interaction vr_combat vr_arms vr_vignette vr_geometry vr_visibility vr_fade motion; do
+for test in vr_interaction vr_combat vr_arms vr_vignette vr_geometry vr_panel_bounds vr_visibility vr_fade motion; do
     run_check "$test"
 done
