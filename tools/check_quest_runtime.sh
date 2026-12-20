@@ -24,6 +24,7 @@ run_check() {
 
 run_check frame_rate runtime/frame_rate.c
 run_check forward_quest runtime/nvn/maxwell/translate.c
+run_check player_eye
 run_check vr_aim runtime/hle/vr_aim.c
 run_check vr_rig runtime/vr/vr_rig.c
 run_check vr_joycon runtime/nvn/vulkan/JoyConTranslator.cpp

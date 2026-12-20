@@ -4126,6 +4126,120 @@ static void mv_eye1_element(VkWriteDescriptorSet *w, const VkBindingInfo *b, int
     w->descriptorCount = 2;
 }
 
+#ifdef __ANDROID__
+// Only the binding shape is shared. Preserve cbuf_info's order and eye-
+// dependent work. Fragment images are the ones just resolved for this draw.
+// The render thread owns the scratch writes from draw() through its update.
+enum { DRAW_WRITES = 32, DRAW_PLANS = 128 };
+typedef struct {
+    Prog *p;
+    VkPipelineLayout layout;
+    int split, count;
+    VkWriteDescriptorSet writes[DRAW_WRITES];
+    VkDescriptorBufferInfo buffers[DRAW_WRITES];
+} DrawPlan;
+
+static DrawPlan *draw_plan(Prog *p) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_DRAW_WRITES");
+        enabled = !e || atoi(e);
+    }
+    if (!enabled || p->mv || p->nbinds > DRAW_WRITES || !vr_running()) return NULL;
+    static DrawPlan cache[DRAW_PLANS];
+    const unsigned slot = ((uint64_t)(uintptr_t)p * UINT64_C(0x9e3779b97f4a7c15)) >> 57;
+    DrawPlan *q = &cache[slot];
+    if (q->p == p && q->layout == p->layout) return q->count > 0 ? q : NULL;
+    q->p = p;
+    q->layout = p->layout;
+    q->count = 0;
+    int n = 0;
+    for (int stage = 0; stage < 2; ++stage) {
+        for (int late = 0; late < 2; ++late) {
+            for (int i = 0; i < p->nbinds; ++i) {
+                const VkBindingInfo *b = &p->binds[i];
+                if (b->set != (uint32_t)stage) continue;
+                unsigned id = b->binding;
+                if (b->count > 1) return NULL;
+                if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+                    if (id >= 17 && id != 18 && id != 19) return NULL;
+                } else if (b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                    if (!stage || id < 32 || id >= 96 || (int)id - 32 >= p->fi->ntex) return NULL;
+                } else return NULL;
+                if ((id == 18 || id == 19) != late) continue;
+                q->writes[n] = (VkWriteDescriptorSet){
+                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = id,
+                    .descriptorCount = 1, .descriptorType = b->type,
+                    .pBufferInfo = id < 32 ? q->buffers + n : NULL};
+                ++n;
+            }
+        }
+        if (!stage) q->split = n;
+    }
+    if (n != p->nbinds || !n) return NULL;
+    q->count = n;
+    return q;
+}
+
+// rs[66][4] consists of a short variable prefix, a fixed last row and zeros.
+// Compare only the values that can differ. A hit refers to an immutable
+// span of the current submission, never to guest memory or a prior frame.
+static VkDescriptorBufferInfo draw_scale(int stage, ShaderInfo *si, const float *row) {
+    typedef struct {
+        uint64_t seq;
+        int n;
+        float fields[6], tex[64][2];
+        VkDescriptorBufferInfo buffer;
+    } Last;
+    static Last last[2];
+    Last *prev = &last[stage];
+    float fields[6] = {1, 1, 0, 0, g_mirror_w, st.alpha_ref};
+    if (row) memcpy(fields, row, 16);
+    const int n = si->ntex <= 0 ? 0 : si->ntex < 64 ? si->ntex : 64;
+    const size_t bytes = n * sizeof tex_sc[stage][0];
+    const uint64_t seq = vk_pending_seq();
+    if (prev->seq == seq && prev->n == n && !memcmp(prev->fields, fields, sizeof fields) &&
+        !memcmp(prev->tex, tex_sc[stage], bytes)) return prev->buffer;
+    float rs[66][4] = {0};
+    memcpy(rs[0], fields, 16);
+    memcpy(rs[65], fields + 4, 8);
+    for (int i = 0; i < n; ++i) memcpy(rs[i + 1], tex_sc[stage][i], 8);
+    prev->buffer = ubo_span(copy_dedupe(stage ? DEDUPE_RSCALE_F : DEDUPE_RSCALE_V, rs, sizeof rs, 256), sizeof rs);
+    prev->seq = seq;
+    prev->n = n;
+    memcpy(prev->fields, fields, sizeof fields);
+    memcpy(prev->tex, tex_sc[stage], bytes);
+    return prev->buffer;
+}
+
+static VkDescriptorSet draw_write_set(DrawPlan *q, int stage, const float *row,
+                                      const float *tint, const VkDescriptorImageInfo *images) {
+    Prog *p = q->p;
+    ShaderInfo *si = stage ? p->fi : p->vi;
+    VkDescriptorSet ds = vk_alloc_set(p->set_layout[stage]);
+    const int end = stage ? q->count : q->split;
+    for (int i = stage ? q->split : 0; i < end; ++i) {
+        VkWriteDescriptorSet *w = q->writes + i;
+        const unsigned id = w->dstBinding;
+        w->dstSet = ds;
+        if (id < 17) {
+            q->buffers[i] = cbuf_info(stage, si, (int)id, 0, 0, 0);
+        } else if (id >= 32) {
+            w->pImageInfo = images + (id - 32);
+        } else if (id == 18) {
+            q->buffers[i] = draw_scale(stage, si, row);
+        } else {
+            static const float zero[8];
+            q->buffers[i] = ubo_span(copy_dedupe(DEDUPE_TINT, tint ? tint : zero, 32, 256), 32);
+        }
+    }
+    // Both fresh sets become visible together just before their first bind.
+    // If texture uploads defer this draw, neither set is bound.
+    if (stage) vkUpdateDescriptorSets(g_vk.dev, (uint32_t)q->count, q->writes, 0, NULL);
+    return ds;
+}
+#endif
+
 static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t set, int stage, ShaderInfo *si, const float *rscale_row0,
                                  const float tint[8], uint32_t gx, uint32_t gy, uint32_t gz, const VkDescriptorImageInfo *pre_ii) {
     VkWriteDescriptorSet w[MAX_BIND];
@@ -5652,7 +5766,13 @@ static void draw_(CmdRec *r, bool indexed) {
             const TexBackend *tb = t ? (const TexBackend *)t->backend : NULL;
             g_draw_samples_screen = tb && tb->gpu_owned && t->width >= 640 && t->height >= 360;
         }
-    VkDescriptorSet vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL);
+    VkDescriptorSet vset;
+#ifdef __ANDROID__
+    DrawPlan *plan = draw_plan(pr);
+    if (plan) vset = draw_write_set(plan, 0, NULL, NULL, NULL);
+    else
+#endif
+        vset = stage_set(pr, pr->set_layout[0], 0, 0, pr->vi, NULL, NULL, 0, 0, 0, NULL);
     PROF_ADD(prof_sets);
     VkDescriptorImageInfo fii[64];
     uint64_t prof_tx_ = prof ? SDL_GetTicksNS() : 0;
@@ -5715,7 +5835,12 @@ static void draw_(CmdRec *r, bool indexed) {
     apply_scissor();
     float rs0[4] = {vp_sx, vp_sy, vp_ox, vp_oy};
     uint64_t prof_t1_ = prof ? SDL_GetTicksNS() : 0;
-    VkDescriptorSet fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii);
+    VkDescriptorSet fset;
+#ifdef __ANDROID__
+    if (plan) fset = draw_write_set(plan, 1, rs0, tint, fii);
+    else
+#endif
+        fset = stage_set(pr, pr->set_layout[1], 1, 1, pr->fi, rs0, tint, 0, 0, 0, fii);
     if (prof) prof_sets += SDL_GetTicksNS() - prof_t1_;
     VkDescriptorSet sets[2] = {vset, fset};
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pr->layout, 0, 2, sets, 0, NULL);  // (always new sets)

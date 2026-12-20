@@ -21,6 +21,7 @@
 #include <string.h>
 
 #include "../hle.h"
+#include "player_eye.h"
 
 #define PLAYER_EYE (MAIN_BASE + 0x1829a30)
 #define PLAYER_ACTOR_REF (MAIN_BASE + 0x18299d0)
@@ -55,9 +56,27 @@ static bool player_yaw_live(float *yaw) {
     return true;
 }
 
+// The movement eye can outlive its room. Use the existing provisional
+// position until the movement block is consistent with the new room.
+static uint64_t motion_actor(void) {
+    const uint64_t actor = *(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF;
+#ifdef __ANDROID__
+    if (g_is_skyward_100 && heap_ptr(actor)) {
+        static _Thread_local PlayerEyeHistory last;
+        const uint8_t *stage = (const uint8_t *)(uintptr_t)(MAIN_BASE + 0x2bf98d8ull);
+        uint64_t name;
+        memcpy(&name, stage, sizeof name);
+        const uint16_t entry = ((uint16_t)stage[34] << 8) | stage[36];
+        const float *e = (const float *)(uintptr_t)PLAYER_EYE;
+        if (player_eye_frozen(&last, name, entry, e) && !player_eye_near(e, player_position_live())) return 0;
+    }
+#endif
+    return actor;
+}
+
 static bool player_eye_live(float eye[3]) {
     if (!g_is_skyward_100) return false;  // (game 1.0.0's addresses: not another version's - runtime/main.c)
-    if (!heap_ptr(*(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF)) {  // (no Link - title, loading - or not moved yet)
+    if (!heap_ptr(motion_actor())) {  // (no Link - title, loading - or not moved yet)
         const float *q = player_position_live();
         if (!q) return false;
         if (eye) eye[0] = q[0], eye[1] = q[1] + 150.0f, eye[2] = q[2];
@@ -76,7 +95,7 @@ static bool player_eye_live(float eye[3]) {
 // 2026-10-25 in Skyloft's lake (SKYRECOMP_PLAYER_SNAP).
 static bool player_feet_y_live(float *y) {
     if (!g_is_skyward_100) return false;  // (game 1.0.0's addresses: not another version's - runtime/main.c)
-    const uint64_t actor = *(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF;
+    const uint64_t actor = motion_actor();
     if (!heap_ptr(actor)) {  // (not moved yet since the load - above)
         const float *q = player_position_live();
         if (q && y) *y = q[1];
@@ -93,7 +112,7 @@ static bool player_feet_y_live(float *y) {
 // +0x14c and +0x314 change too, which a wall leaves alone).
 int player_action(void) {
     if (!g_is_skyward_100) return -1;
-    const uint64_t actor = *(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF;
+    const uint64_t actor = motion_actor();
     if (!heap_ptr(actor)) return -1;
     return (int)*(const volatile uint32_t *)(uintptr_t)(actor + 0x118);
 }
@@ -109,7 +128,7 @@ int player_action(void) {
 #define BEETLE_VTABLE (MAIN_BASE + 0x1570498)
 static bool player_beetle_flying_live(void) {
     if (!g_is_skyward_100) return false;  // (game 1.0.0's addresses: not another version's - runtime/main.c)
-    const uint64_t actor = *(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF;
+    const uint64_t actor = motion_actor();
     if (!heap_ptr(actor)) return false;
     const uint64_t b = *(const volatile uint64_t *)(uintptr_t)(actor + 0x7d38);
     if (heap_ptr(b) && *(const volatile uint64_t *)(uintptr_t)b == BEETLE_VTABLE) return true;
@@ -126,7 +145,7 @@ static bool player_beetle_flying_live(void) {
 #define BOSS_LOCK_VTABLE (MAIN_BASE + 0x1601018)
 static bool player_boss_lock_live(void) {
     if (!g_is_skyward_100) return false;  // (game 1.0.0's addresses: not another version's - runtime/main.c)
-    const uint64_t actor = *(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF;
+    const uint64_t actor = motion_actor();
     if (!heap_ptr(actor)) return false;
     const uint64_t d = *(const volatile uint64_t *)(uintptr_t)(actor + 0x9478);
     return heap_ptr(d) && *(const volatile uint64_t *)(uintptr_t)d == BOSS_LOCK_VTABLE;
@@ -161,7 +180,7 @@ size_t player_snapshot_size(void) { return sizeof(PlayerSnap); }
 void player_snapshot_take(void *out) {
     PlayerSnap *s = out;
     s->eye_ok = player_eye_live(s->eye);
-    s->provisional = s->eye_ok && !heap_ptr(*(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF);
+    s->provisional = s->eye_ok && !heap_ptr(motion_actor());
     s->feet_ok = player_feet_y_live(&s->feet);
     s->cam_ok = game_camera_view_live(s->cam);
     s->beetle = player_beetle_flying_live();
@@ -174,7 +193,7 @@ void player_snapshot_use(const void *snap) { tl_snap = snap; }  // (this thread;
 // load. The rig combines this signal with a wide camera, never uses it alone.
 bool player_eye_provisional(void) {
     if (tl_snap) return tl_snap->provisional;
-    return g_is_skyward_100 && !heap_ptr(*(const uint64_t *)(uintptr_t)PLAYER_ACTOR_REF);
+    return g_is_skyward_100 && !heap_ptr(motion_actor());
 }
 
 bool player_eye(float eye[3]) {
