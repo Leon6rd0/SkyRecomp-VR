@@ -285,6 +285,70 @@ static void cq_resolve_done(uint64_t done) {  // every slot whose submission is 
     pthread_mutex_unlock(&cq_lock);
 }
 
+#ifdef __ANDROID__
+// Every submission slot owns its own pools. sub() waits for the previous
+// user of that slot before making any of its sets available. Reuse only
+// the allocation; all descriptor writes still run, including per-eye ones.
+// As with the graphics program cache, set layouts live until device exit.
+enum { RECYCLE_BINS = 1024, RECYCLE_LIMIT = 4096 };
+typedef struct {
+    VkDescriptorSetLayout layout;
+    uint64_t seq;
+    uint16_t head, tail, next;
+} SetBin;
+typedef struct {
+    SetBin bins[RECYCLE_BINS];
+    struct { VkDescriptorSet ds; uint16_t next; } nodes[RECYCLE_LIMIT + 1];
+    uint16_t count;
+    bool active, overflow;
+} SetReuse;
+static SetReuse set_reuse[SUBS];
+
+// Called only after vk_wait_seq for the previous submission of this slot.
+static bool keep_set_pools(SetReuse *pool, Sub *s, bool completed) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_REUSE_POOLS");
+        enabled = !e || atoi(e);
+    }
+    pool->active = enabled && completed;
+    if (pool->active && !pool->overflow && !s->cur_pool && pool->count < RECYCLE_LIMIT) return true;
+    // Return all storage together on pressure. No additional pools required.
+    if (pool->count) memset(pool->bins, 0, sizeof pool->bins);
+    pool->count = 0;
+    pool->overflow = false;
+    return false;
+}
+
+static SetBin *set_bin(SetReuse *p, VkDescriptorSetLayout layout, uint64_t seq) {
+    if (!p->active || p->overflow) return NULL;
+    unsigned i = ((uint64_t)(uintptr_t)layout * UINT64_C(0x9e3779b97f4a7c15)) >> 54;
+    for (unsigned probe = 0; probe < 16; ++probe) {
+        SetBin *bin = &p->bins[(i + probe) & (RECYCLE_BINS - 1)];
+        if (bin->layout && bin->layout != layout) continue;
+        if (bin->seq != seq) {
+            bin->seq = seq;
+            bin->layout = layout;
+            bin->next = bin->head;
+        }
+        return bin;
+    }
+    p->overflow = true;
+    return NULL;
+}
+
+static void remember_set(SetReuse *p, SetBin *bin, VkDescriptorSet ds) {
+    if (!bin || p->count == RECYCLE_LIMIT) return;
+    // Link a new allocation for the *next* submission of this slot only.
+    const uint16_t n = ++p->count;
+    p->nodes[n].ds = ds;
+    p->nodes[n].next = 0;
+    if (bin->tail) p->nodes[bin->tail].next = n;
+    else bin->head = n;
+    bin->tail = n;
+}
+#endif
+
 static Sub *sub(void) {
     Sub *s = &subs[cur_sub];
     if (s->seq != submit_seq + 1) {  // slot reused: its previous submission must be done
@@ -313,8 +377,24 @@ static Sub *sub(void) {
             s->vr_ts = s->vr_frame_end = false;
             s->vr_frame = 0;
         }
-        for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
+#ifdef __ANDROID__
+        // vk_wait_seq may return early on shutdown or after a timeout.
+        // Never reset or recycle the old slot's sets without timeline proof.
+        uint64_t done = 0;
+        const bool completed = !s->seq ||
+            (vkGetSemaphoreCounterValue(g_vk.dev, g_vk.timeline, &done) == VK_SUCCESS && done >= s->seq);
+        const bool keep = keep_set_pools(&set_reuse[cur_sub], s, completed);
+        if (completed && !keep)
+#endif
+        {
+            for (int i = 0; i < s->npools; i++) vkResetDescriptorPool(g_vk.dev, s->pools[i], 0);
+        }
+#ifdef __ANDROID__
+        // If the previous slot is still busy, allocate from a fresh pool.
+        s->cur_pool = completed ? 0 : s->npools;
+#else
         s->cur_pool = 0;
+#endif
         s->seq = submit_seq + 1;
         s->main_begun = s->upload_begun = false;
     }
@@ -548,6 +628,15 @@ void renderer_wait_seq(uint64_t seq) {
 
 VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
     Sub *s = sub();
+#ifdef __ANDROID__
+    SetReuse *pool = &set_reuse[cur_sub];
+    SetBin *bin = set_bin(pool, layout, s->seq);
+    if (bin && bin->next) {
+        const uint16_t n = bin->next;
+        bin->next = pool->nodes[n].next;
+        return pool->nodes[n].ds;
+    }
+#endif
     for (;;) {
         if (s->cur_pool == s->npools) {
             if (s->npools == 64) FATAL("descriptor pools exhausted (64 pools)\n");
@@ -562,7 +651,12 @@ VkDescriptorSet vk_alloc_set(VkDescriptorSetLayout layout) {
                                           .descriptorPool = s->pools[s->cur_pool], .descriptorSetCount = 1, .pSetLayouts = &layout};
         VkDescriptorSet set;
         VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, &set);
-        if (r == VK_SUCCESS) return set;
+        if (r == VK_SUCCESS) {
+#ifdef __ANDROID__
+            remember_set(pool, bin, set);
+#endif
+            return set;
+        }
         s->cur_pool++;
     }
 }
@@ -3657,7 +3751,7 @@ static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
 // never written while a submitted or pending draw can still refer to them.
 enum { MI_BANKS = 16, MI_BYTES = 2 << 20, MI_SLOTS = 4096 };
 typedef struct {
-    uint64_t addr, retry, frame;
+    uint64_t addr, retry, frame, verified_seq, verified_gen;
     uint32_t count, stride, gen, offset, saved, list;
     const void *rec;
 } MeshEntry;
@@ -3730,7 +3824,15 @@ static bool mesh_layout(const PipeKey *p) {
     return true;
 }
 
-static bool mesh_list_clean(void);
+static bool mesh_list_clean(uint64_t addr, uint32_t size);
+static bool mesh_recheck_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_MESH_COMPARE");
+        enabled = !e || strcmp(e, "0");
+    }
+    return enabled;
+}
 
 static bool mesh_lookup(const PipeKey *p, Range v, uint32_t count, VkSpan *vertex, VkSpan *index) {
     const uint64_t frame = renderer_present_count();
@@ -3765,11 +3867,18 @@ static bool mesh_lookup(const PipeKey *p, Range v, uint32_t count, VkSpan *verte
     if (hit) {
         if (hit->retry > frame) return false;
         // The right eye may borrow the exact left draw's validated bytes
-        // only for this read-only list. All other hits verify every byte.
+        // only for this read-only list. For repeated draws within an eye,
+        // require the same submission and guest-copy generation as well.
+        // Barriers, guest updates and the eye switch invalidate that proof.
         const bool shared = eye_memo_mode >= 2 && eye_memo_rec && hit->rec == eye_memo_rec &&
-                            hit->list == eye_memo_list && hit->frame == frame && mesh_list_clean();
-        if (!shared) {
-            if (memcmp(meshes.data + hit->offset, src, bytes)) {
+                            hit->list == eye_memo_list && hit->frame == frame && mesh_list_clean(v.addr, bytes);
+        const bool fast = mesh_recheck_enabled();
+        const bool verified = fast && eye_memo_mode && eye_memo_rec && hit->frame == frame &&
+                              hit->list == eye_memo_list && hit->verified_seq == vk_pending_seq() &&
+                              hit->verified_gen == gcopy_gen && mesh_list_clean(v.addr, bytes);
+        if (!shared && !verified) {
+            const uint8_t *stored = meshes.data + hit->offset;
+            if (fast ? !mesh_same_bytes(stored, src, bytes) : memcmp(stored, src, bytes) != 0) {
                 // A frequently modified buffer is better served by the regular uploader.
                 if (!hit->retry) { hit->retry = frame + 24; return false; }
                 free_slot = hit;
@@ -3796,6 +3905,8 @@ static bool mesh_lookup(const PipeKey *p, Range v, uint32_t count, VkSpan *verte
     }
     hit->retry = 0;
     hit->frame = frame;
+    hit->verified_seq = eye_memo_mode && eye_memo_rec ? vk_pending_seq() : 0;
+    hit->verified_gen = gcopy_gen;
     if (eye_memo_mode == 1) {
         hit->rec = eye_memo_rec;
         hit->list = eye_memo_list;
@@ -5266,9 +5377,12 @@ static void draw_(CmdRec *r, bool indexed) {
 #ifdef __ANDROID__
     bool oc_ok = false;
     static int oc_active = -1;
+    static bool clip_four;
     if (oc_active < 0) {
         const char *e = getenv("SKYRECOMP_QUEST_OCCLUSION");
         oc_active = !e || strcmp(e, "0");
+        const char *batch = getenv("SKYRECOMP_QUEST_CLIP_BATCH");
+        clip_four = !batch || strcmp(batch, "0");
     }
     // Rigid scene batches only. Leave all other paths, including skinning,
     // instancing, HUD, mirrors, storage writes and multiview, untouched.
@@ -5287,7 +5401,7 @@ static void draw_(CmdRec *r, bool indexed) {
             if (!vk_vr_eye()) g_stereo_camera_patched = true;
             float orig[12], repl[12];
             const bool world = !vr_rig_hand_blocks(orig, repl);
-            if (world && vr_mesh_outside(prepared_camera, (const void *)(uintptr_t)v.addr, v.size, (uint32_t)r->x[2])) {
+            if (world && vr_mesh_outside_impl(clip_four, prepared_camera, (const void *)(uintptr_t)v.addr, v.size, (uint32_t)r->x[2])) {
                 const unsigned eye = vk_vr_eye() & 1;
                 stat_clipped[eye]++;
                 stat_clip_vertices[eye] += r->x[2];
@@ -5879,7 +5993,19 @@ static struct {
 } stereo;
 
 #ifdef __ANDROID__
-static bool mesh_list_clean(void) { return stereo.n == 0; }
+// Counter reports write guest memory outside the stereo journal. Keep
+// both timestamp destinations until eye 1 finishes. An unusual list
+// with more reports falls back to full byte verification.
+static uint64_t mesh_counter_addr[2];
+static unsigned mesh_counters;
+static bool mesh_list_clean(uint64_t addr, uint32_t size) {
+    if (stereo.n || mesh_counters > 2) return false;
+    for (unsigned i = 0; i < mesh_counters; ++i) {
+        const uint64_t dst = mesh_counter_addr[i];
+        if (addr <= dst ? dst - addr < size : addr - dst < 16) return false;
+    }
+    return true;
+}
 #endif
 
 static uint64_t stereo_save(uint64_t addr, uint64_t size) {
@@ -7125,6 +7251,12 @@ static void exec_list(uint64_t handle, int depth) {
             extern uint64_t vk_frame_counter(void);
             if (mode == 1 && vk_frame_counter() != frame_seen) { frame_seen = vk_frame_counter(); frame_ts = ns_to_gpu_ticks(plat_now_ns()); }
             if (!out) break;
+#ifdef __ANDROID__
+            if (stereo.recording && mesh_counters <= 2) {
+                if (mesh_counters < 2) mesh_counter_addr[mesh_counters] = r->x[1];
+                ++mesh_counters;
+            }
+#endif
             out[0] = 0;
             out[1] = mode == 1 ? frame_ts : mode == 3 ? SDL_GetTicksNS() : ns_to_gpu_ticks(plat_now_ns());  // (3 legacy: ns, the old bug)
             static uint64_t *prev_out;  // (frame pacing: the pair's start)
@@ -7181,6 +7313,9 @@ static void exec_list_stereo(uint64_t handle) {
     start = st;
     vk_vr_set_stereo(true);
     stereo.recording = true;
+#ifdef __ANDROID__
+    mesh_counters = 0;
+#endif
     g_stereo_camera_patched = false;
     g_stereo_shadow_or_depth = false;
     stereo.n = 0;

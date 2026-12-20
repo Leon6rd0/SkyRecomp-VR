@@ -620,6 +620,42 @@ static void update_controller_poses(const VrRigAnchor *a, const float reference[
 static float g_hand_orig[12], g_hand_repl[12];
 static bool g_hand_blocks;
 static bool g_door_blocks;  // (vr_rig_door_draw) this draw is the door's leaf, turned: g_hand_orig -> g_hand_repl
+#if !defined(__APPLE__)
+// Adjacent draws often use the same tracked view. Compare the final anchor (including
+// swimming correction), both poses and scale by value. Keep controller updates, model
+// transforms and each eye's projection outside the cache.
+static bool draw_eye_view(const VrRigAnchor *a, const float reference[7], const float eye[7], float view[12]) {
+    const float units = vr_rig_units_per_metre();
+#if defined(__ANDROID__)
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_RIG_CACHE");
+        enabled = !e || strcmp(e, "0");
+    }
+    if (enabled) {
+        static struct {
+            VrRigAnchor anchor;
+            float reference[7], eye[7], view[12], units;
+        } last;
+        // A successful view always has a positive scale. Zero means the cache is empty.
+        if (last.units > 0 && last.units == units && !memcmp(last.eye, eye, sizeof last.eye) &&
+            !memcmp(last.reference, reference, sizeof last.reference) && !memcmp(&last.anchor, a, sizeof last.anchor)) {
+            memcpy(view, last.view, sizeof last.view);
+            return true;
+        }
+        if (!vr_rig_view(a, reference, eye, units, view)) return false;
+        last.anchor = *a;
+        last.units = units;
+        memcpy(last.reference, reference, sizeof last.reference);
+        memcpy(last.eye, eye, sizeof last.eye);
+        memcpy(last.view, view, sizeof last.view);
+        return true;
+    }
+#endif
+    return vr_rig_view(a, reference, eye, units, view);
+}
+#endif
+
 static bool eye_camera(const float mono[28], const float reference[7], const float eye[7], const float fov[4],
                        float out[28], bool direct) {
 #if defined(__APPLE__)
@@ -651,9 +687,12 @@ static bool eye_camera(const float mono[28], const float reference[7], const flo
     static struct { uint64_t pass; float view[12]; } pass_camera[PASS_CAMERAS];
     static int pass_camera_next;
     int pc = -1;
-    for (int i = 0; i < PASS_CAMERAS; i++)
-        if (pass_camera[i].pass == g_vr_pass_id) pc = i;
-    if (memory && memory_recent() && det3(mono + 16) > 0) game = camera, source = 0;
+    const bool main_view = memory && memory_recent() && det3(mono + 16) > 0;
+    if (!main_view) {
+        for (int i = 0; i < PASS_CAMERAS; i++)
+            if (pass_camera[i].pass == g_vr_pass_id) pc = i;
+    }
+    if (main_view) game = camera, source = 0;
     else if (sky_vr_is_scene_camera(mono, 28 * sizeof(float))) {
         if (!direct && pc >= 0 && fabsf(mono[5] - 5.0f) < .01f &&
             getenv("SKYRECOMP_VR_MODEL_CAMERA_TRACE") && !same_view(pass_camera[pc].view, mono + 16)) {
@@ -700,7 +739,7 @@ static bool eye_camera(const float mono[28], const float reference[7], const flo
         if (a.origin[1] + world_off[1] < min_y) a.origin[1] = min_y - world_off[1];
     }
     float view[12];
-    if (!vr_rig_view(&a, reference, eye, vr_rig_units_per_metre(), view)) return false;
+    if (!draw_eye_view(&a, reference, eye, view)) return false;
     if (source == 0) update_controller_poses(&a, reference, eye);  // (on the real game camera only: vr_rig_controller_pose)
     // Link's hand: on its controller - its own view block replaced (game camera x the controller's hand frame), so
     // its lighting turns with it too

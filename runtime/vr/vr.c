@@ -15,6 +15,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <SDL3/SDL.h>
+#if defined(__ANDROID__)
+#include <unistd.h>
+#endif
 
 #include "hle.h"
 #include "settings.h"
@@ -256,7 +259,19 @@ static bool load_instance_functions(void) {
 // ---- the headset's hidden area (XR_KHR_visibility_mask): per eye, triangles in view space on the z = -1 plane
 // (tangents of the view angles), the parts of the eye image the lenses / faceplate never show.
 #if defined(__ANDROID__)
-static bool has_display_rate;
+static bool has_display_rate, has_thread_settings;
+
+// vr_poll runs on the Vulkan submission thread. Register that thread
+// for each new session. The runtime remains in charge of scheduling.
+static void quest_render_thread(void) {
+    if (!has_thread_settings) return;
+    PFN_xrSetAndroidApplicationThreadKHR set_thread = NULL;
+    if (XR_FAILED(p_xrGetInstanceProcAddr(xr_instance, "xrSetAndroidApplicationThreadKHR",
+                                         (PFN_xrVoidFunction *)&set_thread)) || !set_thread) return;
+    XrResult result = set_thread(xr_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, (uint32_t)gettid());
+    LOG("[vr] render thread hint %d\n", (int)result);
+}
+
 static RtDisplayClock display_clock;
 
 static void quest_session_rate(void) {
@@ -378,12 +393,15 @@ static bool create_instance(void) {
     }
     // XR_KHR_visibility_mask: the parts of each eye image the headset hides (hidden_mesh_load)
     has_visibility_mask = runtime_has_extension(XR_KHR_VISIBILITY_MASK_EXTENSION_NAME);
-    const char *extensions[4] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
+    const char *extensions[5] = {XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME};
     uint32_t n_extensions = 1;
     if (has_visibility_mask) extensions[n_extensions++] = XR_KHR_VISIBILITY_MASK_EXTENSION_NAME;
     XrInstanceCreateInfo ci = {.type = XR_TYPE_INSTANCE_CREATE_INFO, .enabledExtensionNames = extensions};
 #ifdef __ANDROID__
     extensions[n_extensions++] = XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME;
+    const char *hint = getenv("SKYRECOMP_QUEST_RENDER_THREAD");
+    has_thread_settings = (!hint || strcmp(hint, "0")) && runtime_has_extension(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
+    if (has_thread_settings) extensions[n_extensions++] = XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME;
     has_display_rate = runtime_has_extension(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
     if (has_display_rate) extensions[n_extensions++] = XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME;
     XrInstanceCreateInfoAndroidKHR android_info = {.type = XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR, .applicationVM = vm,
@@ -650,6 +668,7 @@ void vr_poll(void) {
                     running = true;
 #if defined(__ANDROID__)
                     quest_session_rate();
+                    quest_render_thread();
 #endif
                     reference_valid = false;
                     extern void input_controller_style_changed(void);

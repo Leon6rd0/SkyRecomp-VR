@@ -56,6 +56,30 @@ int main(void) {
     assert(!OUT(3)); // partial triangle
     v[2][0] = 10.01f;
     assert(!OUT(3)); // conservative guard band
+    // Every prefix length, every SIMD lane, including the final record.
+    float batch[72][9] = {{0}};
+    for (int j=0; j<72; ++j) {
+        batch[j][0]=14;
+        batch[j][2]=-10;
+        batch[j][3]=NAN; // non-position data is irrelevant
+    }
+    for (unsigned n=12; n<=21; n+=3) {
+        uint64_t size = n * sizeof batch[0];
+        assert(vr_mesh_outside(p, batch, size, n));
+        assert(!vr_mesh_outside(p, batch, size-1, n));
+        p[19] = -6;
+        assert(!vr_mesh_outside(p, batch, size, n));
+        p[19] = 0;
+        for (unsigned j=0; j<n; j++) {
+            batch[j][0] = 10.01f;
+            assert(!vr_mesh_outside(p, batch, size, n));
+            batch[j][0] = -14;
+            assert(!vr_mesh_outside(p, batch, size, n));
+            batch[j][0] = NAN;
+            assert(!vr_mesh_outside(p, batch, size, n));
+            batch[j][0] = 14;
+        }
+    }
     unsigned rejected = 0;
     for (int i=0; i<50000; ++i) {
         for (int k=0; k<28; ++k) p[k]=rnd()*2;
@@ -66,7 +90,16 @@ int main(void) {
             common &= reference(p,v[j]);
         }
         if (OUT(6)) { assert(common); ++rejected; }
+        unsigned n = 12 + (i % 21) * 3;
+        common = 31;
+        for (unsigned j=0; j<n; ++j) {
+            for (int k=0; k<3; ++k) batch[j][k]=rnd()*10000;
+            common &= reference(p,batch[j]);
+        }
+        bool b = vr_mesh_outside(p,batch,sizeof batch,n);
+        assert(b == vr_mesh_outside_impl(false,p,batch,sizeof batch,n));
+        if (b) assert(common);
     }
     assert(rejected > 1000);
-    puts("PASS independent eyes, clip boundaries and 50000 reference comparisons");
+    puts("PASS independent eyes, clip boundaries and 50000 scalar and batched reference comparisons");
 }

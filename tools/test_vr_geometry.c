@@ -13,6 +13,25 @@ static uint32_t rnd(void) {
     return state;
 }
 
+// Exercise the unaligned vector path, its first block, and every tail length.
+static void test_mesh_bytes(void) {
+    uint8_t a[4100], b[4100];
+    for (unsigned i = 0; i < 4096; ++i) a[1+i] = b[3+i] = (uint8_t)rnd();
+    for (unsigned n = 0; n <= 4096; ++n) {
+        assert(mesh_same_bytes(a+1, b+3, n));
+        if (n) {
+            b[3+n-1] ^= 1;
+            assert(!mesh_same_bytes(a+1, b+3, n));
+            b[3+n-1] ^= 1;
+        }
+    }
+    for (unsigned i = 0; i < 4096; ++i) {
+        b[3+i] ^= 128;
+        assert(!mesh_same_bytes(a+1, b+3, 4096));
+        b[3+i] ^= 128;
+    }
+}
+
 static void test_mesh(void) {
     #define HEADER "#version 460\n#extension GL_KHR_shader_subgroup_basic : require\n" \
                    "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n"
@@ -115,6 +134,7 @@ static void test_cover(void) {
 }
 
 int main(void) {
+    test_mesh_bytes();
     test_mesh();
     test_cover();
     puts("PASS exact vertex reuse and 50000 reversed-Z coverage comparisons");

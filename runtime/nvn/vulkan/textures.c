@@ -737,6 +737,65 @@ static uint64_t fnv_sample(const uint8_t *p, uint64_t n) {
     return h ^ n;
 }
 
+#ifdef __ANDROID__
+// Compare the same guest bytes as fnv_sample. The cached copy is only a
+// witness for the original sample_hash, never evidence that an address is
+// still live or unchanged. Every hit checks the actual bytes, including
+// after an image is freed and its guest or backend address gets reused.
+enum { SAMPLE_BUCKETS = 128, SAMPLE_WAYS = 4, SAMPLE_MAX = 8192 };
+typedef struct {
+    uintptr_t owner;
+    uint64_t size, witness, last;
+} SampleTag;
+static bool sample_match(TexBackend *b, const uint8_t *p, uint64_t n, uint64_t frame) {
+    static SampleTag tags[SAMPLE_BUCKETS][SAMPLE_WAYS];
+    static uint8_t copies[SAMPLE_BUCKETS][SAMPLE_WAYS][SAMPLE_MAX];
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_TEXTURE_SAMPLES");
+        enabled = !e || atoi(e);
+    }
+    if (!enabled) return fnv_sample(p, n) == b->sample_hash;
+    const uint64_t step = n > 4096 ? n / 4096 : 1;
+    // The maximum is 8191 samples at n=8191. Above that, step >= 2.
+    const uint64_t count = n ? 1 + (n - 1) / step : 0;
+    if (count >= SAMPLE_MAX) return fnv_sample(p, n) == b->sample_hash;
+    const uintptr_t key = (uintptr_t)b;
+    const unsigned bucket = ((key >> 4) * UINT64_C(0x9e3779b97f4a7c15)) >> 57;
+    unsigned way = 0;
+    for (unsigned k = 0; k < SAMPLE_WAYS; ++k) {
+        SampleTag *tag = &tags[bucket][k];
+        if (tag->owner == key) { way = k; break; }
+        if (!tag->owner || tag->last < tags[bucket][way].last) way = k;
+    }
+    SampleTag *tag = &tags[bucket][way];
+    uint8_t *copy = copies[bucket][way];
+    if (tag->owner == key && tag->size == n && tag->witness == b->sample_hash) {
+        tag->last = frame;
+        if (step == 1) return !memcmp(p, copy, n);
+        uint64_t j = 0;
+        for (; j + 8 <= count; j += 8) {
+            const uint8_t *q = p + j * step;
+            const uint8_t *c = copy + j;
+            if ((q[0] ^ c[0]) | (q[step] ^ c[1]) | (q[2*step] ^ c[2]) | (q[3*step] ^ c[3]) |
+                (q[4*step] ^ c[4]) | (q[5*step] ^ c[5]) | (q[6*step] ^ c[6]) | (q[7*step] ^ c[7]))
+                return false;
+        }
+        for (; j < count; ++j) if (p[j * step] != copy[j]) return false;
+        return true;
+    }
+    // Compute the original value from exactly the bytes saved, in one pass.
+    uint64_t h = 1469598103934665603ull;
+    for (uint64_t j = 0; j < count; ++j) {
+        const uint8_t x = p[j * step];
+        copy[j] = x;
+        h = (h ^ x) * 1099511628211ull;
+    }
+    *tag = (SampleTag){ key, n, h ^ n, frame };
+    return tag->witness == b->sample_hash;
+}
+#endif
+
 static void upload_pending(NvnTexture *t, TexBackend *b) {
     pthread_mutex_lock(&pending_lock);
     void *px = t->pending_rgba;
@@ -895,8 +954,12 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     }
     if (!restyle && b->uploaded) {
         prof_tex_samples++;
-        uint64_t sh = fnv_sample(mem, total);
-        if (sh == b->sample_hash && !periodic && !always_full) {
+#ifdef __ANDROID__
+        bool same = sample_match(b, mem, total, frame);
+#else
+        bool same = fnv_sample(mem, total) == b->sample_hash;
+#endif
+        if (same && !periodic && !always_full) {
             if (b->dynamic && ++b->unchanged_frames > 300) b->dynamic = false;
             return;
         }
