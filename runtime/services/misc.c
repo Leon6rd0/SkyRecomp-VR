@@ -74,3 +74,55 @@ HLE_FUNC("__memset_device", hle_memset_dev) {
 HLE_FUNC("memcmp", hle_memcmp) {
     c->x[0] = c->x[2] ? (uint64_t)(int64_t)memcmp((const void *)c->x[0], (const void *)c->x[1], (size_t)c->x[2]) : 0;
 }
+
+#ifdef __ANDROID__
+// SDK string comparisons use unsigned bytes and return their exact difference
+// in W0. Avoid locale-dependent host case folding and normalized -1/+1 results.
+static inline uint32_t sdk_ascii_lower(uint32_t ch) {
+    return ch - 'A' < 26u ? ch + ('a' - 'A') : ch;
+}
+
+HLE_FUNC("strncmp", hle_strncmp) {
+    uint64_t n = c->x[2];
+    if (!n) {
+        c->x[0] = 0;
+        return;
+    }
+    const unsigned char *a = (const unsigned char *)(uintptr_t)c->x[0];
+    const unsigned char *b = (const unsigned char *)(uintptr_t)c->x[1];
+    if (!a || !b) {
+        guest_call(c, guest_sym("strncmp"));
+        return;
+    }
+    uint32_t x, y;
+    do {
+        x = *a++;
+        y = *b++;
+    } while (x == y && x && --n);
+    c->x[0] = x - y;
+}
+
+HLE_FUNC("strcasecmp", hle_strcasecmp) {
+    const unsigned char *a = (const unsigned char *)(uintptr_t)c->x[0];
+    const unsigned char *b = (const unsigned char *)(uintptr_t)c->x[1];
+    if (!a || !b) {
+        guest_call(c, guest_sym("strcasecmp"));
+        return;
+    }
+    for (;;) {
+        uint32_t x = *a++, y = *b++;
+        if (x != y) {
+            x = sdk_ascii_lower(x);
+            y = sdk_ascii_lower(y);
+            if (x != y) {
+                c->x[0] = x - y;
+                return;
+            }
+        }
+        if (!x) {
+            c->x[0] = 0;
+            return;
+        }
+    }
+}
+#endif

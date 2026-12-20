@@ -37,16 +37,25 @@ typedef struct {
     size_t len, cap;
 } Str;
 
+static void str_reserve(Str *s, size_t extra) {
+    if (extra >= SIZE_MAX - s->len) abort();
+    const size_t need = s->len + extra + 1;
+    if (need <= s->cap) return;
+    const size_t cap = need <= SIZE_MAX / 2 ? need * 2 : need;
+    char *buf = realloc(s->buf, cap);
+    if (!buf) abort();
+    s->buf = buf;
+    s->cap = cap;
+}
+
 static void sp(Str *s, const char *fmt, ...) {
     va_list ap, ap2;
     va_start(ap, fmt);
     va_copy(ap2, ap);
     int n = vsnprintf(NULL, 0, fmt, ap);
     va_end(ap);
-    if (s->len + n + 1 > s->cap) {
-        s->cap = (s->len + n + 1) * 2;
-        s->buf = realloc(s->buf, s->cap);
-    }
+    if (n < 0) abort();
+    str_reserve(s, (size_t)n);
     vsnprintf(s->buf + s->len, n + 1, fmt, ap2);
     va_end(ap2);
     s->len += n;
@@ -1725,6 +1734,20 @@ static bool id_start(char ch) { return (ch >= 'a' && ch <= 'z') || (ch >= 'A' &&
 static bool id_char(char ch) { return id_start(ch) || (ch >= '0' && ch <= '9'); }
 
 // MSL-spelled instruction body -> GLSL (token-aware; comments and numbers are copied as they are).
+// Input tokens live in the separate instruction body or in local buffers.
+// Copy their known lengths directly, without two printf passes per token.
+// Keep the trailing zero even after one-byte punctuation and comments.
+static inline void glsl_bytes(Str *dst, const char *text, size_t len) {
+    str_reserve(dst, len);
+    memcpy(dst->buf + dst->len, text, len);
+    dst->len += len;
+    dst->buf[dst->len] = 0;
+}
+
+static inline void glsl_text(Str *dst, const char *text) {
+    glsl_bytes(dst, text, strlen(text));
+}
+
 static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
     static const char *const map[][2] = {
         {"float2", "vec2"}, {"float3", "vec3"}, {"float4", "vec4"}, {"int2", "ivec2"}, {"int3", "ivec3"},
@@ -1738,31 +1761,31 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
         if (p[0] == '/' && p[1] == '*') {
             const char *e = strstr(p + 2, "*/");
             e = e ? e + 2 : p + strlen(p);
-            sp(o, "%.*s", (int)(e - p), p);
+            glsl_bytes(o, p, (size_t)(e - p));
             p = e;
             continue;
         }
         if (p[0] == '/' && p[1] == '/') {
             const char *e = strchr(p, '\n');
             if (!e) e = p + strlen(p);
-            sp(o, "%.*s", (int)(e - p), p);
+            glsl_bytes(o, p, (size_t)(e - p));
             p = e;
             continue;
         }
         if (*p >= '0' && *p <= '9') {  // number (0x..u, 1.0f, ...)
             const char *e = p;
             while (id_char(*e) || *e == '.') e++;
-            sp(o, "%.*s", (int)(e - p), p);
+            glsl_bytes(o, p, (size_t)(e - p));
             p = e;
             continue;
         }
-        if (!id_start(*p)) { sp(o, "%c", *p); p++; continue; }
+        if (!id_start(*p)) { glsl_bytes(o, p, 1); p++; continue; }
         const char *e = p;
         while (id_char(*e)) e++;
         int n = (int)(e - p);
         char id[64];
         if (n >= (int)sizeof id || (p > src && p[-1] == '.')) {  // member / swizzle
-            sp(o, "%.*s", n, p);
+            glsl_bytes(o, p, (size_t)n);
             p = e;
             continue;
         }
@@ -1773,10 +1796,10 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
             const char *gt = strchr(p, '>');
             if (!gt) { fail(c, "glsl: bad as_type"); return; }
             int tn = (int)(gt - p - 1);
-            if (tn == 5 && !strncmp(p + 1, "float", 5)) sp(o, "as_f");
-            else if (tn == 4 && !strncmp(p + 1, "uint", 4)) sp(o, "as_u");
-            else if (tn == 3 && !strncmp(p + 1, "int", 3)) sp(o, "as_i");
-            else if (tn == 5 && !strncmp(p + 1, "half2", 5)) sp(o, "unpack_h2");
+            if (tn == 5 && !strncmp(p + 1, "float", 5)) glsl_text(o, "as_f");
+            else if (tn == 4 && !strncmp(p + 1, "uint", 4)) glsl_text(o, "as_u");
+            else if (tn == 3 && !strncmp(p + 1, "int", 3)) glsl_text(o, "as_i");
+            else if (tn == 5 && !strncmp(p + 1, "half2", 5)) glsl_text(o, "unpack_h2");
             else { fail(c, "glsl: as_type<%.*s>", tn, p + 1); return; }
             p = gt + 1;
             continue;
@@ -1786,15 +1809,15 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
             while (id_char(*me)) me++;
             char mem[32];
             snprintf(mem, sizeof mem, "%.*s", (int)(me - m), m);
-            if (!strcmp(mem, "pos")) sp(o, c->stage == STAGE_FRAGMENT ? "gl_FragCoord" : "gl_Position");
-            else if (!strcmp(mem, "psize")) sp(o, "gl_PointSize");
-            else sp(o, "%s", mem);  // a<i> (vertex input), v<i> (varying)
+            if (!strcmp(mem, "pos")) glsl_text(o, c->stage == STAGE_FRAGMENT ? "gl_FragCoord" : "gl_Position");
+            else if (!strcmp(mem, "psize")) glsl_text(o, "gl_PointSize");
+            else glsl_text(o, mem);  // a<i> (vertex input), v<i> (varying)
             p = me;
             continue;
         }
-        if ((!strcmp(id, "char") || !strcmp(id, "short")) && *p == '(') { sp(o, id[0] == 'c' ? "sx8" : "sx16"); continue; }
+        if ((!strcmp(id, "char") || !strcmp(id, "short")) && *p == '(') { glsl_text(o, id[0] == 'c' ? "sx8" : "sx16"); continue; }
         if (!strcmp(id, "tid") || !strcmp(id, "ctaid")) {
-            sp(o, c->stage != STAGE_COMPUTE ? "uvec3(0u)" : id[0] == 't' ? "gl_LocalInvocationID" : "gl_WorkGroupID");
+            glsl_text(o, c->stage != STAGE_COMPUTE ? "uvec3(0u)" : id[0] == 't' ? "gl_LocalInvocationID" : "gl_WorkGroupID");
             continue;
         }
         if (id[0] == 'r' && n > 1 && n < 6) {  // registers beyond r255 (RZ) come from out-of-range encodings
@@ -1804,8 +1827,8 @@ static void glsl_rewrite(Ctx *c, Str *o, const char *src) {
         }
         const char *rep = id;
         for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
-            if (!strcmp(id, map[i][0])) { rep = map[i][1]; break; }
-        sp(o, "%s", rep);
+            if (id[0] == map[i][0][0] && !strcmp(id, map[i][0])) { rep = map[i][1]; break; }
+        glsl_bytes(o, rep, rep == id ? (size_t)n : strlen(rep));
     }
 }
 

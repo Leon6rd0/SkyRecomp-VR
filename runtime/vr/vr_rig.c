@@ -286,7 +286,32 @@ static bool swim_clearance(bool eligible, bool fresh, float y) {
     return swimming || (was_diving && g_water);
 }
 
+// Only repeat a successful 28-float scene test after comparing all its input
+// bytes. Different per-draw matrices at the same guest address are common.
+static bool g_rig_sample_cache;
+#if !defined(__APPLE__)
+static bool scene_projection(const float *ubo, uint64_t bytes) {
+    static float last[28];
+    static bool valid;
+    if (!g_rig_sample_cache || !ubo || bytes < sizeof last)
+        return sky_vr_is_scene_projection(ubo, bytes);
+    if (valid && !memcmp(last, ubo, sizeof last)) return true;
+    if (!sky_vr_is_scene_projection(ubo, bytes)) return false;
+    memcpy(last, ubo, sizeof last);
+    valid = true;
+    return true;
+}
+#endif
+
 void vr_rig_begin_frame(void) {
+#if defined(__ANDROID__) || defined(SKYRECOMP_RIG_CACHE_TEST)
+    static int samples = -1;
+    if (samples < 0) {
+        const char *option = getenv("SKYRECOMP_QUEST_RIG_SAMPLES");
+        samples = !option || strcmp(option, "0");
+    }
+    g_rig_sample_cache = samples;
+#endif
     g_water_hits_before = g_water_hits_now;
     g_water_hits_now = 0;
     g_memory_seen_before = g_memory_seen_now;
@@ -662,7 +687,7 @@ static bool eye_camera(const float mono[28], const float reference[7], const flo
     (void)mono; (void)reference; (void)eye; (void)fov; (void)out;
     return false;
 #else
-    if (!mono || !sky_vr_is_scene_projection(mono, 28 * sizeof(float))) return false;
+    if (!mono || !scene_projection(mono, 28 * sizeof(float))) return false;
     // The game camera Vg. A block's view is Vg times the draw's model matrix (terrain chunks, the sky dome, Link's
     // skinned parts), so Vg comes from game memory; mirrored blocks (a reflection pass: its own camera) and frames
     // where memory doesn't match any draw fall back to the block's own view when that is a plain camera.
@@ -815,7 +840,7 @@ static LinkMesh g_link_mesh[LINK_MESH_CACHE];
 
 // A cheap stable identity for immutable vertex data. Addresses alone may be recycled after an area load. Sampling
 // the beginning, middle and end distinguishes meshes without hashing megabytes of vertices every draw.
-static uint64_t mesh_hash(uint64_t addr, uint64_t size) {
+static uint64_t mesh_hash_raw(uint64_t addr, uint64_t size) {
     if (!addr || !size) return 0;
     const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
     uint64_t h = 1469598103934665603ull;
@@ -824,6 +849,26 @@ static uint64_t mesh_hash(uint64_t addr, uint64_t size) {
     for (int s = 0; s < 3; s++)
         for (uint64_t i = 0; i < sample; i++) h = (h ^ p[start[s] + i]) * 1099511628211ull;
     return h;
+}
+
+// Keep the original identity function. Addresses only select a candidate,
+// never a hit. Re-read every sampled byte before reusing a hash. No frame
+// lifetime, object identity or game memory immutability is assumed.
+static uint64_t mesh_hash(uint64_t addr, uint64_t size) {
+    if (!g_rig_sample_cache || !addr || size < 64) return mesh_hash_raw(addr, size);
+    typedef struct { uint8_t sample[3][64]; uint64_t hash; bool valid; } Sample;
+    static Sample cache[1024];
+    Sample *entry = cache + (((addr >> 4) * 0x9e3779b97f4a7c15ull) >> 54);
+    const uint8_t *p = (const uint8_t *)(uintptr_t)addr;
+    uint8_t bytes[3][64];
+    memcpy(bytes[0], p, 64);
+    memcpy(bytes[1], p + (size - 64) / 2, 64);
+    memcpy(bytes[2], p + (size - 64), 64);
+    if (entry->valid && !memcmp(entry->sample, bytes, sizeof bytes)) return entry->hash;
+    memcpy(entry->sample, bytes, sizeof bytes);
+    entry->hash = mesh_hash_raw((uintptr_t)entry->sample, sizeof entry->sample);
+    entry->valid = true;
+    return entry->hash;
 }
 
 static bool known_link_mesh(uint64_t hash, uint64_t count, uint64_t size) {
@@ -1420,7 +1465,7 @@ bool vr_rig_held_skin_draw(const float *slot0, uint64_t size0, const float *bone
     if (off < 0) off = getenv("SKYRECOMP_VR_NO_HELD") != NULL;
     g_skin_on = false;
     if (off || count != SLINGSHOT_COUNT || !slot0 || !bones || bone_bytes < 48 || bone_bytes / 48 > 16 || !hands_on() ||
-        !g_rig.have_game_view || !sky_vr_is_scene_projection(slot0, size0))
+        !g_rig.have_game_view || !scene_projection(slot0, size0))
         return false;
     extern uint64_t renderer_present_count(void);
     const uint64_t now = renderer_present_count() + 1;
@@ -1583,7 +1628,7 @@ bool vr_rig_beetle_draw(const float *slot0, uint64_t size0, uint64_t count, uint
     extern uint64_t renderer_present_count(void);
     const uint64_t now = renderer_present_count() + 1;
     if (count == BRACELET_COUNT && vb_size == BRACELET_VB) {  // (the bracelet: with the Beetle's own move)
-        if (off || !slot0 || !hands_on() || !beetle_out() || !sky_vr_is_scene_projection(slot0, size0)) return false;
+        if (off || !slot0 || !hands_on() || !beetle_out() || !scene_projection(slot0, size0)) return false;
         memcpy(g_bracelet_block, slot0 + 16, sizeof g_bracelet_block), g_bracelet_frame = now;
         beetle_bracelet_measure();
         memcpy(g_skin_T, g_beetle_T, sizeof g_skin_T);
@@ -1593,7 +1638,7 @@ bool vr_rig_beetle_draw(const float *slot0, uint64_t size0, uint64_t count, uint
         return true;
     }
     if (off || !beetle_mesh(count, vb_size) || !slot0 || !hands_on() || !g_rig.have_game_view ||
-        !sky_vr_is_scene_projection(slot0, size0))
+        !scene_projection(slot0, size0))
         return false;
     const float *m = slot0 + 16;
     // (in his right hand: within reach of it; in flight it is far from it and stays the game's)
@@ -1678,7 +1723,7 @@ void vr_rig_beetle_near_note(const float *slot0, uint64_t size0, const float *bo
     extern uint64_t renderer_present_count(void);
     const uint64_t now = renderer_present_count() + 1;
     if (!slot0 || !g_beetle_frame || g_beetle_frame + 2 < now || beetle_mesh(count, vb_size) ||
-        !sky_vr_is_scene_projection(slot0, size0))
+        !scene_projection(slot0, size0))
         return;
     const float *m = slot0 + 16, *b = g_beetle_m;
     float d2 = (m[3] - b[3]) * (m[3] - b[3]) + (m[7] - b[7]) * (m[7] - b[7]) + (m[11] - b[11]) * (m[11] - b[11]);
@@ -1706,7 +1751,7 @@ void vr_rig_beetle_near_note(const float *slot0, uint64_t size0, const float *bo
 void vr_rig_skinned_note(const float *slot0, uint64_t size0, const float *bones, uint64_t bone_bytes, uint64_t count) {
     static int log = -1;
     if (log < 0) log = getenv("SKYRECOMP_VR_HAND_LOG") != NULL;
-    if (!log || !slot0 || !bones || !hands_on() || !sky_vr_is_scene_projection(slot0, size0)) return;
+    if (!log || !slot0 || !bones || !hands_on() || !scene_projection(slot0, size0)) return;
     const uint64_t nb = bone_bytes / 48;
     if (nb < 1 || nb > 16) return;
     extern uint64_t renderer_present_count(void);
@@ -1779,7 +1824,7 @@ static uint64_t part_count[HELD_KINDS][4];  // (index counts of the parts seen o
 static bool held_draw(const float *slot0, uint64_t size0, uint64_t count) {
     static int off = -1;
     if (off < 0) off = getenv("SKYRECOMP_VR_NO_HELD") != NULL;
-    if (off || !slot0 || !hands_on() || !sky_vr_is_scene_projection(slot0, size0)) return false;
+    if (off || !slot0 || !hands_on() || !scene_projection(slot0, size0)) return false;
     extern uint64_t renderer_present_count(void);
     const uint64_t now = renderer_present_count() + 1;
     const float *m = slot0 + 16;
@@ -1968,7 +2013,7 @@ bool vr_rig_held_draw(const float *slot0, uint64_t size0, uint64_t count) {
     if (held_draw(slot0, size0, count)) return true;
     static int show = -1;
     if (show < 0) show = getenv("SKYRECOMP_VR_SHOW_BACK") != NULL;
-    if (show || g_rig.mode != 1 || !slot0 || !hands_on() || !g_rig.have_game_view || !sky_vr_is_scene_projection(slot0, size0)) return false;
+    if (show || g_rig.mode != 1 || !slot0 || !hands_on() || !g_rig.have_game_view || !scene_projection(slot0, size0)) return false;
     extern uint64_t renderer_present_count(void);
     const uint64_t now = renderer_present_count() + 1;
     const float *m = slot0 + 16, *v = g_rig.game_view;
@@ -2065,7 +2110,12 @@ static void rig_debug_hand(int side, int state, const float *placed) {
 
 // (exec.c) Which hand a rigid draw is: 0 left, 1 right, -1 none
 int vr_rig_hand_side(const float *slot0, uint64_t size0, uint64_t count, uint64_t vb, uint64_t vb_size) {
-    if (!slot0 || !hands_on() || !sky_vr_is_scene_projection(slot0, size0)) return -1;
+    // A hand has a specific vertex layout. Preserve the rejected-mesh
+    // trace when diagnostics explicitly request it.
+    static int trace = -1;
+    if (trace < 0) trace = getenv("SKYRECOMP_VR_HAND_LOG") != NULL;
+    if (g_rig_sample_cache && !trace && (vb_size != HAND_MESH_VB || count < 600 || count > 900)) return -1;
+    if (!slot0 || !hands_on() || !scene_projection(slot0, size0)) return -1;
     if (count == BRACELET_COUNT && vb_size == BRACELET_VB && beetle_out()) return -1;  // (the Beetle's bracelet, not a hand)
     const float *v = g_rig.game_view;
     float e[3];
@@ -2268,7 +2318,7 @@ bool vr_rig_is_link_draw(const float *slot0, uint64_t size0, const float *bones,
     const float *v = g_rig.game_view;
     float e[3];
     for (int r = 0; r < 3; r++) e[r] = v[r * 4] * g_rig.link[0] + v[r * 4 + 1] * g_rig.link[1] + v[r * 4 + 2] * g_rig.link[2] + v[r * 4 + 3];
-    if (!sky_vr_is_scene_projection(slot0, size0)) {  // (the shadow pass keeps Link: his shadow stays)
+    if (!scene_projection(slot0, size0)) {  // (the shadow pass keeps Link: his shadow stays)
         if (bones && bone_bytes >= 48) {  // (log: skinned draws at him in another pass - once each)
             float nearest = 1e30f;
             for (int i = 0; i < (int)(bone_bytes / 48); i++) {

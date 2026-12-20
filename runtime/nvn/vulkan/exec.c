@@ -1581,9 +1581,32 @@ static bool written_since_barrier(const NvnTexture *t) {  // (the same object, o
 
 static VkRect2D scissor_rect(void);
 
+#ifdef __ANDROID__
+// Small offscreen passes often use just one corner of a full-sized
+// color/depth pair. Limit tile loads and stores to the draw scissor.
+// Keep the original viewport, image dimensions and sampling coordinates.
+static bool pass_limited;
+static int32_t pass_scissor[4];
+
+static bool render_area_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_RENDER_AREA");
+        enabled = !e || strcmp(e, "0");
+    }
+    return enabled;
+}
+#endif
+
 // A clear on a fresh render pass can initialize the tile directly. An
 // existing pass still needs the explicit clear at its original position.
 static void begin_pass(VkClearAttachment *initial) {
+#ifdef __ANDROID__
+    // Both clears and draws come through here. A new scissor needs a
+    // fresh render area even when the framebuffer did not change.
+    if (in_pass && pass_limited && memcmp(pass_scissor, st.scissor[0], sizeof pass_scissor))
+        vk_end_pass_at(-1);
+#endif
     // The same targets as the open pass: it goes on (setting the same targets again would otherwise end the pass
     // and start it again, with its attachment barriers)
     if (in_pass && !memcmp(&pass_rt, &st.rt, sizeof st.rt) &&
@@ -1805,6 +1828,27 @@ static void begin_pass(VkClearAttachment *initial) {
             }
         }
     }
+#ifdef __ANDROID__
+    pass_limited = false;
+    // No box fitting, hidden-area draws, multiview or rate attachment
+    // can expand the scissor on this path. Full clears stay full-sized.
+    if (!eye_output && !mv && !g_mv_list && !pass_bounds_on && !pass_mask_injected && !pass_vrs_attached &&
+        pass_samples == 1 && pass_ncolor == 1 && has_d && ca[0].imageView && ca[0].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+        da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && (!has_s || sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) &&
+        minw >= 1024 && minh >= 768 && vr_stereo_active() && render_area_enabled()) {
+        vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = vp_oy = 0;
+        const VkRect2D rect = scissor_rect();
+        const uint64_t pixels = (uint64_t)rect.extent.width * rect.extent.height;
+        const int32_t *sc = st.scissor[0];
+        const bool whole_depth = sc[0] <= 0 && sc[1] <= 0 &&
+            (int64_t)sc[0] + sc[2] >= st.rt.depth->width && (int64_t)sc[1] + sc[3] >= st.rt.depth->height;
+        if (!whole_depth && pixels && pixels <= (uint64_t)minw * minh / 2) {
+            ri.renderArea = rect;
+            memcpy(pass_scissor, st.scissor[0], sizeof pass_scissor);
+            pass_limited = true;
+        }
+    }
+#endif
     vkCmdBeginRendering(cb, &ri);
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
@@ -3753,7 +3797,7 @@ enum { MI_BANKS = 16, MI_BYTES = 2 << 20, MI_SLOTS = 4096 };
 typedef struct {
     uint64_t addr, retry, frame, verified_seq, verified_gen;
     uint32_t count, stride, gen, offset, saved, list;
-    const void *rec;
+    const void *rec, *first_rec;
 } MeshEntry;
 typedef struct { uint64_t seq, last; uint32_t gen, used; } MeshBank;
 static struct {
@@ -3864,6 +3908,7 @@ static bool mesh_lookup(const PipeKey *p, Range v, uint32_t count, VkSpan *verte
             break;
         }
     }
+    const bool fast = mesh_recheck_enabled();
     if (hit) {
         if (hit->retry > frame) return false;
         // The right eye may borrow the exact left draw's validated bytes
@@ -3872,11 +3917,16 @@ static bool mesh_lookup(const PipeKey *p, Range v, uint32_t count, VkSpan *verte
         // Barriers, guest updates and the eye switch invalidate that proof.
         const bool shared = eye_memo_mode >= 2 && eye_memo_rec && hit->rec == eye_memo_rec &&
                             hit->list == eye_memo_list && hit->frame == frame && mesh_list_clean(v.addr, bytes);
-        const bool fast = mesh_recheck_enabled();
         const bool verified = fast && eye_memo_mode && eye_memo_rec && hit->frame == frame &&
                               hit->list == eye_memo_list && hit->verified_seq == vk_pending_seq() &&
                               hit->verified_gen == gcopy_gen && mesh_list_clean(v.addr, bytes);
-        if (!shared && !verified) {
+        // When several draws share a mesh, the first command on the
+        // left can validate the first right-eye use. Keep it separate
+        // from the last command. Retire both on the first right use.
+        const bool extra = fast && !shared && !verified && eye_memo_mode >= 2 && eye_memo_rec &&
+                           hit->first_rec == eye_memo_rec && hit->list == eye_memo_list &&
+                           hit->frame == frame && mesh_list_clean(v.addr, bytes);
+        if (!shared && !verified && !extra) {
             const uint8_t *stored = meshes.data + hit->offset;
             if (fast ? !mesh_same_bytes(stored, src, bytes) : memcmp(stored, src, bytes) != 0) {
                 // A frequently modified buffer is better served by the regular uploader.
@@ -3902,6 +3952,12 @@ static bool mesh_lookup(const PipeKey *p, Range v, uint32_t count, VkSpan *verte
         uint32_t saved = mesh_index_build(dst, stride, count, (uint16_t *)(dst + bytes), meshes.table);
         hit = free_slot;
         *hit = (MeshEntry){.addr = v.addr, .count = count, .stride = stride, .gen = b->gen, .offset = offset, .saved = saved};
+    }
+    if (eye_memo_mode == 1) {
+        if (hit->frame != frame || hit->list != eye_memo_list || !hit->first_rec)
+            hit->first_rec = fast ? eye_memo_rec : NULL;
+    } else {
+        hit->first_rec = NULL;
     }
     hit->retry = 0;
     hit->frame = frame;

@@ -23,10 +23,11 @@ run_check() {
 }
 
 run_check frame_rate runtime/frame_rate.c
+run_check quest_dispatch
 run_check forward_quest runtime/nvn/maxwell/translate.c
 run_check player_eye
 run_check vr_aim runtime/hle/vr_aim.c
-run_check vr_rig runtime/vr/vr_rig.c
+run_check vr_rig runtime/vr/vr_rig.c -DSKYRECOMP_RIG_CACHE_TEST
 run_check vr_joycon runtime/nvn/vulkan/JoyConTranslator.cpp
 run_check stereo_camera_hook runtime/nvn/vulkan/StereoCameraHook.cpp
 for test in vr_interaction vr_combat vr_arms vr_vignette vr_geometry vr_visibility vr_fade motion; do

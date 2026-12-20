@@ -40,7 +40,14 @@ struct KThread {
     jmp_buf unwind;
     bool started, finished;
     KThread *anext;        // every thread of this boot (g_klock)
+#if defined(__ANDROID__) || defined(SKYRECOMP_DISPATCH_TEST)
+    struct DispatchSlot *dispatch_cache;  // owned by this guest thread, valid only while running
+#endif
 };
+
+#if defined(__ANDROID__) || defined(SKYRECOMP_DISPATCH_TEST)
+void dispatch_bind_thread(KThread *thread);
+#endif
 
 typedef struct KSharedMem {
     KObject obj;

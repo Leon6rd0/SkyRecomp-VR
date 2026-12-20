@@ -217,7 +217,13 @@ static void *thread_main(void *arg) {
     t_cur = t;
     crash_handler_install();
     rt_set_fpcr(0);
+#ifdef __ANDROID__
+    dispatch_bind_thread(t);
+#endif
     if (!setjmp(t->unwind)) guest_call(&t->cpu, t->entry);
+#ifdef __ANDROID__
+    t->dispatch_cache = NULL;
+#endif
     pthread_mutex_lock(&g_klock);
     t->finished = true;
     kernel_signal(&t->obj);

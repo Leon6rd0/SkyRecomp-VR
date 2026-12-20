@@ -1,4 +1,5 @@
 // Guest address -> recompiled function lookup, and host (HLE) function registry.
+#include <inttypes.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -6,6 +7,9 @@
 #include <unistd.h>
 
 #include "gamelib.h"
+#if defined(__ANDROID__) || defined(SKYRECOMP_DISPATCH_TEST)
+#include "kernel.h"
+#endif
 #include "hle.h"
 
 typedef struct { const uint64_t *addrs; const GuestFn *fns; uint64_t count, lo, hi; bool interior; } FnTable;
@@ -69,7 +73,7 @@ static int unimpl_counts[MAX_HLE];
 static void hle_unimplemented(Cpu *c) {
     int i = (int)((unimpl_pc - HLE_BASE) / 16);
     if (unimpl_counts[i]++ < 3)
-        LOG("[hle] UNIMPLEMENTED %s (x0=%llx x1=%llx lr=%llx) -> returning 0\n", hle_slots[i].name, c->x[0],
+        LOG("[hle] UNIMPLEMENTED %s (x0=%" PRIx64 " x1=%" PRIx64 " lr=%" PRIx64 ") -> returning 0\n", hle_slots[i].name, c->x[0],
             c->x[1], c->x[30]);
     c->x[0] = 0;
 }
@@ -149,8 +153,28 @@ GuestFn dispatch_lookup(uint64_t addr) {
 
 // Small direct-mapped cache in front of the binary search
 #define DCACHE 4096
-static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
+static __thread struct DispatchSlot { uint64_t addr; GuestFn fn; } dcache[DCACHE];
 
+#if defined(__ANDROID__) || defined(SKYRECOMP_DISPATCH_TEST)
+// Look up the TLS base once per guest thread. The canonical CPU always
+// runs on its own host thread. Other callers use the regular TLS path.
+void dispatch_bind_thread(KThread *thread) {
+    thread->dispatch_cache = dcache;
+}
+#endif
+
+static inline unsigned dispatch_index(uint64_t pc) {
+#if defined(__ANDROID__) || defined(SKYRECOMP_DISPATCH_TEST)
+    // Fold high bits into the aligned slots for distant modules.
+    return (unsigned)((pc >> 2) ^ (pc >> 14)) & (DCACHE - 1);
+#else
+    return (unsigned)(pc >> 2) & (DCACHE - 1);
+#endif
+}
+
+#if defined(__ANDROID__) || defined(SKYRECOMP_DISPATCH_TEST)
+__attribute__((noinline))
+#endif
 static GuestFn dispatch_slow(Cpu *c) {
     uint64_t pc = c->pc;
     if (pc >= HLE_BASE && pc < HLE_BASE + HLE_SIZE) {
@@ -184,9 +208,9 @@ static GuestFn dispatch_slow(Cpu *c) {
         }
         uint64_t off;
         const char *s = loader_symbol_at(c->x[30], &off);
-        FATAL("no function at %llx (lr=%llx %s+%llx)\n", pc, c->x[30], s ? s : "?", off);
+        FATAL("no function at %" PRIx64 " (lr=%" PRIx64 " %s+%" PRIx64 ")\n", pc, c->x[30], s ? s : "?", off);
     }
-    unsigned h = (unsigned)(pc >> 2) & (DCACHE - 1);
+    unsigned h = dispatch_index(pc);
     dcache[h].addr = pc;
     dcache[h].fn = f;
     return f;
@@ -254,8 +278,14 @@ void dispatch_trace_tick(uint64_t frame) {
 // Always tail-calls, so chains of indirect jumps don't grow the host stack.
 void rt_dispatch(Cpu *c) {
     if (__builtin_expect(g_dispatch_trace, 0)) trace_pc(c->pc, c->x[30]);
-    unsigned h = (unsigned)(c->pc >> 2) & (DCACHE - 1);
-    GuestFn f = dcache[h].addr == c->pc ? dcache[h].fn : dispatch_slow(c);
+    const unsigned h = dispatch_index(c->pc);
+#if defined(__ANDROID__) || defined(SKYRECOMP_DISPATCH_TEST)
+    KThread *t = c->thread;
+    const struct DispatchSlot *cache = t && &t->cpu == c && t->dispatch_cache ? t->dispatch_cache : dcache;
+#else
+    const struct DispatchSlot *cache = dcache;
+#endif
+    GuestFn f = cache[h].addr == c->pc ? cache[h].fn : dispatch_slow(c);
     __attribute__((musttail)) return f(c);
 }
 
@@ -313,9 +343,10 @@ void rt_fatal_trace(void) {
     plat_print_backtrace();
     Cpu *c = kernel_current_cpu();
     if (c) {
-        fprintf(stderr, "guest: sp=%llx lr=%llx\n", c->sp, c->x[30]);
+        fprintf(stderr, "guest: sp=%" PRIx64 " lr=%" PRIx64 "\n", c->sp, c->x[30]);
         for (int i = 0; i < 31; i += 4)
-            fprintf(stderr, "  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx  x%-2d %016llx\n", i, c->x[i], i + 1,
+            fprintf(stderr, "  x%-2d %016" PRIx64 "  x%-2d %016" PRIx64
+                            "  x%-2d %016" PRIx64 "  x%-2d %016" PRIx64 "\n", i, c->x[i], i + 1,
                     c->x[i + 1], i + 2, c->x[i + 2], i + 3, c->x[i + 3]);
     }
     plat_fatal_notice();
@@ -326,12 +357,12 @@ void rt_fatal_trace(void) {
 
 void rt_udf(Cpu *c, uint64_t pc) {
     (void)c;
-    FATAL("undefined instruction / trap at %llx\n", pc);
+    FATAL("undefined instruction / trap at %" PRIx64 "\n", pc);
 }
 
 void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) {
     (void)c;
-    FATAL("brk #%u at %llx\n", imm, pc);
+    FATAL("brk #%u at %" PRIx64 "\n", imm, pc);
 }
 
 // ---- crash reporting
@@ -367,7 +398,7 @@ bool rt_fault_watch(uint64_t fa, uint64_t pc) {
         for (int i = 0; i < nseen; i++) found |= !strcmp(seen[i], key);
         if (!found && nseen < 64) {
             snprintf(seen[nseen++], 48, "%s", key);
-            fprintf(stderr, "[watch] +%#llx by %s\n", fa - g_watch_lo, nm);
+            fprintf(stderr, "[watch] +%#" PRIx64 " by %s\n", fa - g_watch_lo, nm);
         }
     }
     plat_protect(watch_page, PLAT_PAGE, PLAT_PROT_RW);
