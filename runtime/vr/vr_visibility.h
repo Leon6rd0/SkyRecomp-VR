@@ -83,6 +83,20 @@ static inline bool vr_mesh_outside_impl(bool vectorize, const float eye[28], con
         if (!outside) return false;
     }
 #if defined(__aarch64__) && defined(__ARM_NEON)
+    // Probe only NEON records, after the scalar prefix. Empty intersection
+    // proves this eye cannot reject the whole draw. All possible rejects
+    // still go through the original complete test, including finite checks.
+    if (prefix < count && count >= 256) {
+        const size_t quarter = (size_t)((count - prefix) / 4) * stride;
+        uint8_t sample[4 * stride];
+        memcpy(sample, src + quarter, 16);
+        memcpy(sample + stride, src + 2 * quarter, 16);
+        memcpy(sample + 2 * stride, src + 3 * quarter, 16);
+        memcpy(sample + 3 * stride, src + 4 * quarter - stride, 16);
+        if (!(outside & vr_clip_four(m, sample, 4))) {
+            return false;
+        }
+    }
     if (prefix < count) outside &= vr_clip_four(m, src, count - prefix);
 #endif
     return outside != 0;

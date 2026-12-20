@@ -56,14 +56,17 @@ int main(void) {
     assert(!OUT(3)); // partial triangle
     v[2][0] = 10.01f;
     assert(!OUT(3)); // conservative guard band
-    // Every prefix length, every SIMD lane, including the final record.
-    float batch[72][9] = {{0}};
-    for (int j=0; j<72; ++j) {
+    // Exercise every prefix and every position, sampled or not, on
+    // both sides of the large-mesh threshold and in a longer stream.
+    const unsigned counts[] = {12, 15, 18, 21, 255, 258, 261, 264, 267, 1023};
+    float batch[1023][9] = {{0}};
+    for (unsigned j=0; j<sizeof batch / sizeof batch[0]; ++j) {
         batch[j][0]=14;
         batch[j][2]=-10;
         batch[j][3]=NAN; // non-position data is irrelevant
     }
-    for (unsigned n=12; n<=21; n+=3) {
+    for (unsigned i=0; i<sizeof counts / sizeof counts[0]; ++i) {
+        unsigned n = counts[i];
         uint64_t size = n * sizeof batch[0];
         assert(vr_mesh_outside(p, batch, size, n));
         assert(!vr_mesh_outside(p, batch, size-1, n));
@@ -73,9 +76,18 @@ int main(void) {
         for (unsigned j=0; j<n; j++) {
             batch[j][0] = 10.01f;
             assert(!vr_mesh_outside(p, batch, size, n));
+            p[19] = 3;
+            assert(vr_mesh_outside(p, batch, size, n));
+            p[19] = -1; // only vertex j is visible to this eye
+            assert(!vr_mesh_outside(p, batch, size, n));
+            p[19] = 0;
+            batch[j][0] = 12.1f; // exactly on the guard band
+            assert(!vr_mesh_outside(p, batch, size, n));
             batch[j][0] = -14;
             assert(!vr_mesh_outside(p, batch, size, n));
             batch[j][0] = NAN;
+            assert(!vr_mesh_outside(p, batch, size, n));
+            batch[j][0] = INFINITY;
             assert(!vr_mesh_outside(p, batch, size, n));
             batch[j][0] = 14;
         }
@@ -91,6 +103,7 @@ int main(void) {
         }
         if (OUT(6)) { assert(common); ++rejected; }
         unsigned n = 12 + (i % 21) * 3;
+        if (i % 64 == 0) n = 255 + (i / 64 % 5) * 3;
         common = 31;
         for (unsigned j=0; j<n; ++j) {
             for (int k=0; k<3; ++k) batch[j][k]=rnd()*10000;

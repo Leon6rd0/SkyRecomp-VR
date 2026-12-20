@@ -5138,6 +5138,148 @@ static void hud_mark_scene_targets(Prog *pr) {
 }
 
 static uint64_t prof_tp_;
+#ifdef __ANDROID__
+// The opening shadow sequence reuses a corner of a cleared scratch pair.
+// Record only completed draws on eye 0. Keep the two terminal clears and
+// all command state on eye 1. A different sequence replays normally.
+enum ShadowStep { SH_START, SH_CAST, SH_FILTER, SH_SEAL, SH_FINISH, SH_RGB, SH_DEPTH, SH_READY, SH_DONE };
+typedef struct {
+    NvnTexture *color, *depth, *map[6];
+    enum ShadowStep step;
+    unsigned n, draws, remaining;
+    bool fail;
+} ShadowPrefix;
+static ShadowPrefix shadow = {.fail = true};
+
+static bool shadow_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("SKYRECOMP_QUEST_SHADOWS");
+        enabled = !e || strcmp(e, "0");
+    }
+    return enabled;
+}
+
+static bool shadow_output(NvnTexture *t) {
+    for (unsigned i = 0; i < shadow.n; ++i)
+        if (shadow.map[i] == t) return true;
+    return false;
+}
+
+static bool shadow_region(void) {
+    const int32_t *s = st.scissor[0];
+    return s[0] == 0 && s[1] == 474 && s[2] == 605 && s[3] == 606;
+}
+
+static void shadow_clear(const CmdRec *r, bool depth) {
+    if (shadow.fail || shadow.step == SH_DONE) return;
+    NvnTexture *t = depth ? st.rt.depth : st.rt.color[0];
+    if (!t || (!depth && r->x[0]) || st.rt.has_dview || st.rt.has_cview[0] ||
+        t->width != 1920 || t->height != 1080) {
+        shadow.fail = true;
+        return;
+    }
+    if (shadow.step == SH_START) {
+        const int32_t *s = st.scissor[0];
+        if (s[0] || s[1] || s[2] != 1920 || s[3] != 1080 ||
+            (depth ? !r->x[0] : (r->x[2] & 15) != 15)) shadow.fail = true;
+        if (depth) shadow.depth = t;
+        else shadow.color = t;
+    } else if (!shadow_region() || st.rt.ncolor != 1 || st.rt.color[0] != shadow.color ||
+               st.rt.depth != shadow.depth || (depth && (r->x[2] & 255) != 255)) {
+        shadow.fail = true;
+    } else if (depth && shadow.step == SH_DEPTH && t == shadow.depth && r->x[0]) {
+        shadow.step = SH_READY;
+    } else if (!depth && shadow.step == SH_RGB && t == shadow.color && (r->x[2] & 15) == 7) {
+        shadow.step = SH_DEPTH;
+    } else shadow.fail = true;
+}
+
+// Each map is built in light space. The caster draws write RGB only,
+// followed by a reduction, a filter back into scratch, a seal draw and
+// the final reduction. Reject partial, aliased or eye-dependent lists.
+static void shadow_draw(Prog *pr, const CmdRec *r) {
+    if (shadow.fail || shadow.step == SH_DONE) return;
+    NvnTexture *t = st.rt.color[0];
+    if (shadow.step == SH_READY && !shadow_region()) shadow.step = SH_DONE;
+    if (shadow.step == SH_DONE) {
+        for (int i = 0; i < st.rt.ncolor; ++i)
+            if (shadow_output(st.rt.color[i])) shadow.fail = true;
+        return;
+    }
+    if (g_stereo_camera_patched || naliases || st.rt.ncolor != 1 || !t || st.rt.has_cview[0] ||
+        st.rt.has_dview || st.ds[3] || pr->vi->ntex || pr->vi->uses_gmem || pr->fi->uses_gmem ||
+        pr->vi->uses_gmem_store || pr->fi->uses_gmem_store) {
+        shadow.fail = true;
+        return;
+    }
+    const uint64_t fs = pr->fs_hash;
+    if (shadow_region()) {
+        if (t != shadow.color || !st.rt.depth || st.rt.depth != shadow.depth || (st.channel_mask & 15) != 7) {
+            shadow.fail = true;
+            return;
+        }
+        if (shadow.step == SH_FILTER && fs == 0xb89b7f8511818ae2ull && pr->fi->ntex == 8) {
+            for (int i = 0; i < 8; ++i)
+                if (shader_texture_object(1, &pr->fi->tex[i]) != shadow.map[shadow.n - 1]) shadow.fail = true;
+            shadow.step = SH_SEAL;
+        } else if (shadow.step == SH_SEAL && fs == 0xc80ca0358bdcb816ull && !pr->fi->ntex) {
+            shadow.step = SH_FINISH;
+        } else if ((shadow.step == SH_START || shadow.step == SH_READY || shadow.step == SH_CAST) &&
+                   !pr->fi->ntex && (fs == 0xc80ca0358bdcb816ull || fs == 0x63e04dc177672c70ull || fs == 0xef9a1432302bd8eaull)) {
+            shadow.step = SH_CAST;
+        } else shadow.fail = true;
+    } else {
+        if ((st.color_state[0] & 1) || st.viewport[0][0] || st.viewport[0][1] ||
+            st.viewport[0][2] != 303 || st.viewport[0][3] != 303 ||
+            fs != 0x8b484023c36af316ull || r->x[2] != 4 || st.rt.depth || (st.channel_mask & 15) != 15 ||
+            t->width != 303 || t->height != 303 || st.scissor[0][0] || st.scissor[0][1] ||
+            st.scissor[0][2] != 303 || st.scissor[0][3] != 303 || pr->fi->ntex != 1 ||
+            shader_texture_object(1, &pr->fi->tex[0]) != shadow.color) {
+            shadow.fail = true;
+            return;
+        }
+        if (shadow.step == SH_CAST && shadow.n < sizeof shadow.map / sizeof *shadow.map &&
+            !shadow_output(t) && t != shadow.color && t != shadow.depth) {
+            shadow.map[shadow.n++] = t;
+            shadow.step = SH_FILTER;
+        } else if (shadow.step == SH_FINISH && shadow.map[shadow.n - 1] == t) shadow.step = SH_RGB;
+        else shadow.fail = true;
+    }
+    shadow.draws++;
+}
+
+static bool shadow_ready(void) {
+    if (shadow.fail || shadow.step != SH_DONE || !shadow.n || naliases) return false;
+    for (unsigned i = 0; i < shadow.n; ++i) {
+        const TexBackend *b = shadow.map[i]->backend, *e = b ? b->vr_eye : NULL;
+        if (!e || e->presented || e->custom || e->scalable || !b->image || !e->image || b->presented || b->scalable || b->custom ||
+            b->samples != 1 || b->levels != 1 || b->layers != 1 || b->depth != 1 || b->width != 303 || b->height != 303 ||
+            e->width != b->width || e->height != b->height || e->format != b->format || e->samples != 1 ||
+            e->layers != 1 || e->levels != 1 || e->depth != 1 || (b->image == e->image && b->layer0 == e->layer0) ||
+            b->aspect != VK_IMAGE_ASPECT_COLOR_BIT || e->aspect != b->aspect) return false;
+    }
+    return true;
+}
+
+// Keep the separate eye images valid even when a later list reads
+// the previous output before writing a new one. Never copy the scene.
+static void shadow_copy(void) {
+    VkCommandBuffer cb = vk_cmd();
+    vk_full_barrier(cb);
+    for (unsigned i = 0; i < shadow.n; ++i) {
+        TexBackend *b = shadow.map[i]->backend, *e = b->vr_eye;
+        const VkImageCopy region = {.srcSubresource = {b->aspect, 0, b->layer0, 1},
+                                    .dstSubresource = {e->aspect, 0, e->layer0, 1},
+                                    .extent = {b->width, b->height, 1}};
+        vkCmdCopyImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, e->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    }
+    vk_full_barrier(cb);
+    shadow.remaining = shadow.draws;
+}
+#endif
+
+
 static void draw_(CmdRec *r, bool indexed) {
     prepared_source = NULL;
     const VrArmVertex *arm_vertices = NULL;
@@ -5597,6 +5739,9 @@ static void draw_(CmdRec *r, bool indexed) {
 #endif
     if (g_debug_frame) debug_draw(pr, r, indexed);
     if (ct_on()) ct_draw(pr, "draw");
+#ifdef __ANDROID__
+    shadow_draw(pr, r);
+#endif
     alias_draw_check();
     pass_sample_hazard(pr);
     resolve_feedback(pr, mv);
@@ -7206,6 +7351,11 @@ static void exec_list(uint64_t handle, int depth) {
         CmdRec *r = (CmdRec *)(uintptr_t)p;
         void *x = r->extra;
         if (r->op < CMD_COUNT) op_counts[r->op]++;
+#ifdef __ANDROID__
+        if (r->op >= CMD_CLEAR_TEXTURE && !shadow.fail && r->op != CMD_DRAW_ARRAYS &&
+            r->op != CMD_DRAW_ELEMENTS && r->op != CMD_BARRIER && r->op != CMD_FENCE_SYNC &&
+            r->op != CMD_REPORT_COUNTER && r->op != CMD_SET_DEPTH_CLAMP) shadow.fail = true;
+#endif
         const uint64_t op_t0 = prof ? SDL_GetTicksNS() : 0;
         switch (r->op) {
         case CMD_END: return;
@@ -7291,6 +7441,9 @@ static void exec_list(uint64_t handle, int depth) {
                 st.rt.color[i] = (NvnTexture *)(uintptr_t)rt->tex[i];
                 st.rt.cview[i] = rt->views[i];
                 st.rt.has_cview[i] = rt->has_view[i];
+#ifdef __ANDROID__
+                if (!shadow.fail && shadow.step == SH_DONE && shadow_output(st.rt.color[i])) shadow.fail = true;
+#endif
             }
             st.rt.depth = (NvnTexture *)(uintptr_t)rt->depth;
             st.rt.dview = rt->dview;
@@ -7329,6 +7482,10 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_SET_PRIMITIVE_RESTART: st.prim_restart = r->x[0] != 0; st.restart_index = (uint32_t)r->x[1]; break;
         case CMD_SET_COPY_STRIDES: st.copy_row_stride = r->x[0]; st.copy_image_stride = r->x[1]; break;
         case CMD_CLEAR_COLOR: {
+#ifdef __ANDROID__
+            if (shadow.remaining && shadow_region()) break;
+            shadow_clear(r, false);
+#endif
             snap_reason = "clear-color"; snapshots_invalidate(NULL);
             int index = (int)r->x[0];
             if (getenv("LARECOMP_LOG_CLEARS") && index < st.rt.ncolor && st.rt.color[index])
@@ -7368,6 +7525,10 @@ static void exec_list(uint64_t handle, int depth) {
             break;
         }
         case CMD_CLEAR_DEPTH_STENCIL:
+#ifdef __ANDROID__
+            if (shadow.remaining && shadow_region()) break;
+            shadow_clear(r, true);
+#endif
             snap_reason = "clear-depth"; snapshots_invalidate(NULL);
             if (ct_on() && st.rt.depth)
                 LOG("[ct] clear-depth %p d%d s%d sc %d %d %d %d\n", (void *)st.rt.depth, r->x[0] != 0, r->x[2] != 0, st.scissor[0][0],
@@ -7403,8 +7564,20 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_DISPATCH:  // (VR stereo: once, in eye 0; both eyes' draws read its results)
             if (!vk_vr_eye()) dispatch_compute((uint32_t)r->x[0], (uint32_t)r->x[1], (uint32_t)r->x[2]);
             break;
-        case CMD_DRAW_ARRAYS: draw(r, false); break;
-        case CMD_DRAW_ELEMENTS: draw(r, true); break;
+        case CMD_DRAW_ARRAYS: case CMD_DRAW_ELEMENTS:
+#ifdef __ANDROID__
+            if (shadow.remaining) { shadow.remaining--; break; }
+            if (!shadow.fail && shadow.step != SH_DONE) {
+                const unsigned before = shadow.draws;
+                const uint64_t submitted = stat_draws;
+                draw(r, r->op == CMD_DRAW_ELEMENTS);
+                if (shadow.step != SH_DONE && !shadow.fail &&
+                    (before == shadow.draws || submitted == stat_draws || g_stereo_camera_patched)) shadow.fail = true;
+                break;
+            }
+#endif
+            draw(r, r->op == CMD_DRAW_ELEMENTS);
+            break;
         case CMD_UPDATE_UNIFORM_BUFFER:  // (both VR eyes: later draws of the list read the values in order)
             stereo_guest_write(r->x[0] + r->x[2], r->x[3]);
             memcpy((void *)(uintptr_t)(r->x[0] + r->x[2]), x, r->x[3]);
@@ -7504,6 +7677,9 @@ static void exec_list_stereo(uint64_t handle) {
     g_mv_list = mv_enabled();
     mv_epoch = 0, mv_npass = 0, mv_nlater = 0, pass_mv_skip = false;
     vk_vr_list_begin();
+#ifdef __ANDROID__
+    shadow = (ShadowPrefix){.fail = g_mv_list || g_debug_frame || naliases || g_is_las || !shadow_enabled()};
+#endif
     static int memo_on = -1;  // SKYRECOMP_VR_NO_EYE_MEMO=1: eye 1 copies its guest data again (A/B)
     if (memo_on < 0) memo_on = !getenv("SKYRECOMP_VR_NO_EYE_MEMO");
     eye_memo_list++;
@@ -7525,6 +7701,9 @@ static void exec_list_stereo(uint64_t handle) {
     if (share_independent && stat_draws - draws_before >= (uint64_t)min_draws &&
         !g_stereo_camera_patched && !g_stereo_shadow_or_depth && vk_vr_list_shareable()) {
         vk_vr_list_share_outputs();
+#ifdef __ANDROID__
+        shadow.fail = true;
+#endif
         vk_vr_set_stereo(false);
         stereo.n = 0;
         stereo.used = 0;
@@ -7536,6 +7715,11 @@ static void exec_list_stereo(uint64_t handle) {
     }
 
     stereo_guest_rollback();
+#ifdef __ANDROID__
+    // Replay all bindings. Only skip verified draws and intermediate scratch clears.
+    if (!stereo.n && shadow_ready()) shadow_copy();
+    shadow.fail = true;
+#endif
 
     // SKYRECOMP_VR_SPLIT_EYES=1: eye 0 goes to the GPU now, which works on it while eye 1 is replayed (RGP: the GPU
     // idled ~30% of a frame waiting for lists submitted once both eyes were recorded). Measured neutral in Skyloft:
